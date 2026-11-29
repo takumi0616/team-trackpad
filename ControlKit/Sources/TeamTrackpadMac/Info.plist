@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>net.personalcast.teamtrackpad.mac</string>
+	<key>CFBundleExecutable</key><string>TeamTrackpadMac</string>
+	<key>CFBundleName</key><string>Team Trackpad</string>
+	<key>CFBundleDisplayName</key><string>Team Trackpad</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>1.0</string>
+	<key>CFBundleVersion</key><string>1</string>
+	<key>CFBundleDevelopmentRegion</key><string>ja</string>
+	<key>CFBundleLocalizations</key><array><string>ja</string><string>en</string></array>
+	<key>NSHumanReadableCopyright</key><string>Team Trackpad</string>
+	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>LSUIElement</key><true/>
+	<key>NSBluetoothAlwaysUsageDescription</key><string>登録した iPhone と、参加した人の iPhone から、トラックパッドとキーボードの操作を Bluetooth で受け取るために使います</string>
+</dict>
+</plist>

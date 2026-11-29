@@ -1,0 +1,314 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0BAD0A0A64A3AC1C6015AC4D /* ControlCore in Frameworks */ = {isa = PBXBuildFile; productRef = 347CC5AFB3B056C6E9CD0FEF /* ControlCore */; };
+		B8ACD27806D90C215A319C9B /* PadUI in Frameworks */ = {isa = PBXBuildFile; productRef = 83E163C2E068590E5103929D /* PadUI */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		ED5B688503A5C9309FFEE8B1 /* TeamTrackpadApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = TeamTrackpadApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		992149AA1A72F85FB288855B /* TeamTrackpadApp */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = TeamTrackpadApp;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		E9202E1D068E46C538A5F83B /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0BAD0A0A64A3AC1C6015AC4D /* ControlCore in Frameworks */,
+				B8ACD27806D90C215A319C9B /* PadUI in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		F594023427866C2DED97501A = {
+			isa = PBXGroup;
+			children = (
+				992149AA1A72F85FB288855B /* TeamTrackpadApp */,
+				077DD582DD7B3B749CA540D3 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		077DD582DD7B3B749CA540D3 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				ED5B688503A5C9309FFEE8B1 /* TeamTrackpadApp.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		BB8A5F0D6A870D744A433E0F /* TeamTrackpadApp */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 7294D117FC34402F9B4EFA8E /* Build configuration list for PBXNativeTarget "TeamTrackpadApp" */;
+			buildPhases = (
+				A9F776EF1091EE15AA1E5801 /* Sources */,
+				E9202E1D068E46C538A5F83B /* Frameworks */,
+				33F9B2EF64F7A443E5E28E28 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				992149AA1A72F85FB288855B /* TeamTrackpadApp */,
+			);
+			name = TeamTrackpadApp;
+			packageProductDependencies = (
+				347CC5AFB3B056C6E9CD0FEF /* ControlCore */,
+				83E163C2E068590E5103929D /* PadUI */,
+			);
+			productName = TeamTrackpadApp;
+			productReference = ED5B688503A5C9309FFEE8B1 /* TeamTrackpadApp.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B8E1897A543610AA06F71090 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					BB8A5F0D6A870D744A433E0F = {
+						CreatedOnToolsVersion = 27.0;
+					};
+				};
+			};
+			buildConfigurationList = E81727B71E2C580C6CC74CC9 /* Build configuration list for PBXProject "TeamTrackpadApp" */;
+			developmentRegion = ja;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				ja,
+				en,
+				Base,
+			);
+			mainGroup = F594023427866C2DED97501A;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				842A2103B3F693DE9C118F0A /* XCLocalSwiftPackageReference "../ControlKit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 077DD582DD7B3B749CA540D3 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				BB8A5F0D6A870D744A433E0F /* TeamTrackpadApp */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		33F9B2EF64F7A443E5E28E28 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A9F776EF1091EE15AA1E5801 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		0CCDD4E7B8B0F962588D1F0A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		97E38B1CD18ED251E66A283A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		9AB4D4379A5FBC0CBC74F86B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.extra.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Team Trackpad";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Mac の Team Trackpad と Bluetooth でつなぎ、トラックパッドとキーボードの操作を送るために使います";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Mac に出た QR（登録・参加）を読むために使います";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Bluetooth が使えない時に、同じ Wi-Fi の Mac を見つけてつなぐために使います";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.personalcast.teamtrackpad;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		D4E1E2745BA39BFC3B8693CB /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.extra.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = "Team Trackpad";
+				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.utilities";
+				INFOPLIST_KEY_NSBluetoothAlwaysUsageDescription = "Mac の Team Trackpad と Bluetooth でつなぎ、トラックパッドとキーボードの操作を送るために使います";
+				INFOPLIST_KEY_NSCameraUsageDescription = "Mac に出た QR（登録・参加）を読むために使います";
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Bluetooth が使えない時に、同じ Wi-Fi の Mac を見つけてつなぐために使います";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.personalcast.teamtrackpad;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		E81727B71E2C580C6CC74CC9 /* Build configuration list for PBXProject "TeamTrackpadApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				0CCDD4E7B8B0F962588D1F0A /* Debug */,
+				97E38B1CD18ED251E66A283A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		7294D117FC34402F9B4EFA8E /* Build configuration list for PBXNativeTarget "TeamTrackpadApp" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9AB4D4379A5FBC0CBC74F86B /* Debug */,
+				D4E1E2745BA39BFC3B8693CB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		842A2103B3F693DE9C118F0A /* XCLocalSwiftPackageReference "../ControlKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../ControlKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		347CC5AFB3B056C6E9CD0FEF /* ControlCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = ControlCore;
+		};
+		83E163C2E068590E5103929D /* PadUI */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = PadUI;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = B8E1897A543610AA06F71090 /* Project object */;
+}

@@ -1,0 +1,5 @@
+title: Team Trackpad
+description: iPhone を Mac のトラックパッドとキーボードに / Your iPhone as a spare trackpad and keyboard for your Mac
+theme: jekyll-theme-minimal
+plugins:
+  - jekyll-github-metadata
