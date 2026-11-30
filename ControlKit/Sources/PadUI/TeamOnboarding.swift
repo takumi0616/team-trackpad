@@ -23,9 +23,10 @@ struct TeamOnboardingView: View {
                     .tag(1)
                 card(icon: "checklist", color: .green,
                      title: tr("使う前に、Mac で 1 回だけ", "Once, on your Mac"),
-                     lines: [tr("Mac に Team Trackpad（Mac 用）を入れて開き、Bluetooth とアクセシビリティを許可します。", "Install and open Team Trackpad for Mac, then allow Bluetooth and Accessibility."),
-                             tr("Mac のメニューの「iPhone を登録する」で出た QR を、この iPhone で読みます。", "Choose \"Register iPhone\" in the Mac's menu and scan the QR code with this iPhone."),
-                             tr("★効かなくなってからでは入れられません。今のうちに済ませてください。", "★You can't set this up after your trackpad fails, so do it now.")])
+                     lines: [tr("Mac で下の頁を開き、Team Trackpad（Mac 用・無料）をダウンロードして開きます。Bluetooth とアクセシビリティを許可します。", "On your Mac, open the page below, download the free Team Trackpad for Mac and open it. Allow Bluetooth and Accessibility."),
+                             tr("Mac の右上のメニューバーの印から「iPhone を登録する」を選び、出た QR をこの iPhone で読みます。", "Click the icon at the top right of the Mac's menu bar, choose \"Register iPhone\" and scan the QR code with this iPhone."),
+                             tr("★効かなくなってからでは入れられません。今のうちに済ませてください。", "★You can't set this up after your trackpad fails, so do it now.")],
+                     link: true)
                     .tag(2)
                 VStack(spacing: 18) {
                     Spacer()
@@ -55,7 +56,7 @@ struct TeamOnboardingView: View {
         .interactiveDismissDisabled()
     }
 
-    private func card(icon: String, color: Color, title: String, lines: [String]) -> some View {
+    private func card(icon: String, color: Color, title: String, lines: [String], link: Bool = false) -> some View {
         VStack(spacing: 18) {
             Spacer()
             Image(systemName: icon).font(.system(size: 64)).foregroundStyle(color)
@@ -64,6 +65,17 @@ struct TeamOnboardingView: View {
                 ForEach(lines, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
             }
             .padding(.horizontal, 28)
+            if link {
+                // Mac で開く頁（使い方と Mac 用のダウンロード）。AirDrop で Mac へ送ると、そのまま Mac で開く
+                VStack(spacing: 8) {
+                    Text(TeamPrefs.siteLabel).font(.callout.monospaced()).textSelection(.enabled)
+                    ShareLink(item: TeamPrefs.siteURL) {
+                        Label(tr("Mac へ送る（AirDrop など）", "Send to Mac (AirDrop etc.)"), systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("onboarding-send-url")
+                }
+            }
             Spacer()
         }
     }

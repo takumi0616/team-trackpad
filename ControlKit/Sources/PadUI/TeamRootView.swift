@@ -29,6 +29,9 @@ public struct TeamRootView: View {
 
 enum TeamPrefs {
     static let nameKey = "ttp_display_name"
+    /// 使い方と Mac 用のダウンロードの頁（Mac で開いてもらう）
+    static let siteURL = URL(string: "https://teamtrackpad.personalcast.net/")!
+    static let siteLabel = "teamtrackpad.personalcast.net"
     /// ほかの人の画面の印に出る名前（決めていなければ機種の名前）
     @MainActor static var displayName: String {
         let v = (UserDefaults.standard.string(forKey: nameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -115,7 +118,14 @@ struct TeamHomeView: View {
                         "Shown next to your marker on the Mac's screen when using it together. If left empty: \"\(PadModel.deviceDisplayName())\"."))
             }
             Section {
-                Label(tr("Mac には Team Trackpad（Mac 用）を入れておきます", "Install Team Trackpad for Mac on your Mac"), systemImage: "laptopcomputer.and.arrow.down")
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(tr("Mac には Team Trackpad（Mac 用・無料）を入れておきます。Mac で次の頁を開いて、ダウンロードのボタンを押します", "Install the free Team Trackpad for Mac. Open this page on your Mac and click the download button"), systemImage: "laptopcomputer.and.arrow.down")
+                    Text(TeamPrefs.siteLabel).font(.body.monospaced()).textSelection(.enabled).padding(.leading, 34)
+                }
+                ShareLink(item: TeamPrefs.siteURL) {
+                    Label(tr("Mac へ送る（AirDrop など）", "Send to Mac (AirDrop etc.)"), systemImage: "square.and.arrow.up")
+                }
+                .accessibilityIdentifier("team-send-url")
                 Label(tr("つなぐのは Bluetooth（Wi-Fi が無くても使えます）", "Connects over Bluetooth (works without Wi-Fi)"), systemImage: "dot.radiowaves.left.and.right")
                 Label(tr("鍵はこの iPhone の Keychain だけに置きます", "Keys stay in this iPhone's Keychain"), systemImage: "lock")
                 Button { introAgain = true } label: { Label(tr("はじめの案内をもう一度見る", "Show the introduction again"), systemImage: "questionmark.circle") }
