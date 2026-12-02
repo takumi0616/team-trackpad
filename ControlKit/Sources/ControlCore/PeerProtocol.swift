@@ -162,6 +162,8 @@ public enum PairingCommand {
     public static let refused = "pair-no"
     /// Mac → iPhone：Mac の備えの状態（"macstatus:ax=1;login=1;ver=0.2.0"）
     public static let statusPrefix = "macstatus:"
+    /// iPhone → Mac：「ログインした時に開く」を入にして（登録した iPhone だけ。2026-12-02）
+    public static let setLogin = "macsetlogin:1"
     /// Mac → iPhone：登録の知らせの終わり（pair-ok の後、アプリごとの付け足しの知らせがあればそれも送った後に送る）。
     /// iPhone はこれを受けて登録を終える
     public static let done = "pair-end"

@@ -45,7 +45,7 @@ struct TeamHomeView: View {
     @State private var scanning = false
     @State private var registering: MacRegistration?
     @State private var scanError: String?
-    @State private var openPad = PadLaunch.route == "pad"
+    @State private var openPad = PadLaunch.route == "pad" || PadLaunch.autoConnect
     @State private var forgetting: PairStore.SavedPeer?
     @State private var introAgain = false
     @AppStorage(TeamPrefs.nameKey) private var name = ""
@@ -58,7 +58,7 @@ struct TeamHomeView: View {
         func entry(_ name: String, group: Bool, ago: Double) -> PairStore.SavedPeer {
             let p = PairingPayload(name: name, key: key, addresses: [], port: 0).with(service: UUID().uuidString, group: group ? true : nil)
             return PairStore.SavedPeer(id: UUID().uuidString, payload: p.encoded(), added: Date(timeIntervalSinceNow: -ago - 86400),
-                                       lastConnected: Date(timeIntervalSinceNow: -ago), lastKind: "ble")
+                                       lastConnected: Date(timeIntervalSinceNow: -ago), lastKind: "ble", lastStatus: group ? nil : "ax=1;login=1;lock=0;apps=1;ver=1.1")
         }
         return [entry(tr("自分の MacBook", "My MacBook"), group: false, ago: 600),
                 entry(tr("会議室の Mac", "Meeting Room Mac"), group: true, ago: 7200)]
@@ -79,6 +79,12 @@ struct TeamHomeView: View {
                                     Text(e.name).foregroundStyle(.primary)
                                     Text((e.guest ? tr("参加（その場だけ）・", "Joined (this session only) · ") : tr("登録済み・", "Registered · ")) + e.whenText)
                                         .font(.footnote).foregroundStyle(.secondary)
+                                    // 登録した Mac の備え（最後につないだ時の Mac の状態。2026-12-02 点検の改善点 1）
+                                    if !e.guest, let r = MacReadiness(raw: e.lastStatus).homeLine(lastConnected: e.lastConnected) {
+                                        Label(r.text, systemImage: r.ok ? "checkmark.shield" : "exclamationmark.triangle.fill")
+                                            .font(.footnote).foregroundStyle(r.ok ? Color.green : Color.orange)
+                                            .accessibilityIdentifier("team-ready-\(e.name)")
+                                    }
                                 }
                                 Spacer()
                                 Image(systemName: "chevron.right").font(.footnote).foregroundStyle(.tertiary)

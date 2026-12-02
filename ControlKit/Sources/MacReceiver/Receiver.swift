@@ -183,26 +183,36 @@ final class Receiver {
     /// iPhone の「備えの点検」に出す、この Mac の状態
     func macStatus() -> String {
         let ax = AXIsProcessTrusted() ? 1 : 0
-        let login = SMAppService.mainApp.status == .enabled ? 1 : 0
+        // 1＝入・2＝システム設定での許可待ち・0＝切（2026-12-02 点検の改善点 1・3）
+        let st = SMAppService.mainApp.status
+        let login = st == .enabled ? 1 : (st == .requiresApproval ? 2 : 0)
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-        return PairingCommand.statusPrefix + "ax=\(ax);login=\(login);ver=\(ver)"
+        // 画面に鍵がかかっているか（iPhone に「パスワードは文字の欄から」と出すため。改善点 2）
+        let lock = Self.screenLocked ? 1 : 0
+        // アプリケーションのフォルダの外（ダウンロードなど）で動いているか（改善点 6）
+        let place = AppPlace.isInApplications ? 1 : 0
+        return PairingCommand.statusPrefix + "ax=\(ax);login=\(login);lock=\(lock);apps=\(place);ver=\(ver)"
+    }
+
+    static var screenLocked: Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
+    /// iPhone から「ログインした時に開く」を入にする頼み（登録した iPhone だけ。改善点 3）
+    var onSetLogin: (() -> Void)?
+
+    /// スリープから戻った時（改善点 2）：だれもつながっていなければ、Bluetooth の待ち受けを立て直す
+    /// （眠る前の広告が戻らない時の保険。つながっている人がいる時は触らない）
+    func didWake() {
+        trace.note("wake people=\(people.count) ble=\(bleStatus)")
+        guard people.isEmpty, candidates.isEmpty else { return }
+        startBLE()
     }
 
     func start() {
         stop()
         syncKeys()
-        let b = BLEListener(service: devices.service, keys: { [keyBox] in keyBox.get() }, name: name)
-        checkOtherReceiver()
-        b.advertiseSlot = { [slotBox] in slotBox.get() }
-        b.onState = { [weak self] s in Task { @MainActor in
-            if self?.bleStatus != s { self?.trace.note("ble status \(s)") }
-            self?.bleStatus = s; self?.onChange?()
-        } }
-        // Bluetooth の段取り（電源・広告・つながり）を記録へ（11/29 Team Trackpad の初めての試しで、記録に何も残らず止まった所が分からなかった）
-        if PeerBLE.log == nil { PeerBLE.log = { [weak self] s in Task { @MainActor in self?.trace.note(s) } } }
-        b.onConnection = { [weak self] pc in Task { @MainActor in self?.adopt(pc) } }
-        ble = b
-        b.start()
+        startBLE()
         plugin?.restart(host: pluginHost)
         status = devices.devices.isEmpty ? tr("iPhone がまだ登録されていません（「iPhone を登録する」から）", "No iPhone registered yet (use \"Register iPhone\")") : tr("iPhone を待っています", "Waiting for an iPhone")
         readProfile()
@@ -217,6 +227,22 @@ final class Receiver {
             injector.expose.start()
         }
         onChange?()
+    }
+
+    private func startBLE() {
+        ble?.stop(); ble = nil
+        let b = BLEListener(service: devices.service, keys: { [keyBox] in keyBox.get() }, name: name)
+        checkOtherReceiver()
+        b.advertiseSlot = { [slotBox] in slotBox.get() }
+        b.onState = { [weak self] s in Task { @MainActor in
+            if self?.bleStatus != s { self?.trace.note("ble status \(s)") }
+            self?.bleStatus = s; self?.onChange?()
+        } }
+        // Bluetooth の段取り（電源・広告・つながり）を記録へ（11/29 Team Trackpad の初めての試しで、記録に何も残らず止まった所が分からなかった）
+        if PeerBLE.log == nil { PeerBLE.log = { [weak self] s in Task { @MainActor in self?.trace.note(s) } } }
+        b.onConnection = { [weak self] pc in Task { @MainActor in self?.adopt(pc) } }
+        ble = b
+        b.start()
     }
 
     func stop() {
@@ -473,6 +499,11 @@ final class Receiver {
         }
         if case .ping(let id) = m { pc.send(.pong(id: id)); return }
         guard let me = people.values.first(where: { $0.conn === pc }) else { return }
+        if case .command(let c) = m, c == PairingCommand.setLogin {
+            // 「ログインした時に開く」を iPhone から入にする（登録した iPhone だけ。参加の人からは受けない）
+            if !me.guest { trace.note("set login from iphone"); onSetLogin?() }
+            return
+        }
         if me.key != holder {
             // 順番を持っていない人：動きは印だけ。クリック・スクロール・キーは、操作している人が手を止めていれば順番を取る
             let claims = holder == nil || GroupCommand.claimsFloor(m)
@@ -816,6 +847,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let axLine = NSMenuItem(title: "", action: #selector(openAccessibility), keyEquivalent: "")
     private let invertItem = NSMenuItem(title: tr("スクロールの向きを逆にする", "Reverse Scroll Direction"), action: #selector(toggleInvert), keyEquivalent: "")
     private let loginItem = NSMenuItem(title: tr("ログインした時に開く（急に効かなくなった時の備え）", "Open at Login (a backup if input suddenly stops working)"), action: #selector(toggleLogin), keyEquivalent: "")
+    /// 「ログインした時に開く」が切れている時だけ出す注意の行（2026-12-02 点検の改善点 3）
+    private let loginWarnLine = NSMenuItem(title: "", action: #selector(fixLogin), keyEquivalent: "")
+    private let setup = SetupWindow()
     private let devicesItem = NSMenuItem(title: tr("登録した iPhone", "Registered iPhones"), action: nil, keyEquivalent: "")
     private var qrTimer: Timer?
     private var qrLabel: NSTextField?
@@ -840,6 +874,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if ReceiverConfig.plugin != nil { menu.addItem(pluginLine) }
         axLine.target = self
         menu.addItem(axLine)
+        loginWarnLine.target = self
+        menu.addItem(loginWarnLine)
+        let setupItem = NSMenuItem(title: tr("はじめの設定・備えの点検…", "Setup and Readiness Check…"), action: #selector(showSetup), keyEquivalent: "")
+        setupItem.target = self
+        menu.addItem(setupItem)
         menu.addItem(.separator())
         let pair = NSMenuItem(title: tr("iPhone を登録する（QR を出す）…", "Register iPhone (show QR code)…"), action: #selector(showQR), keyEquivalent: "")
         pair.target = self
@@ -886,35 +925,116 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             c.title = title; c.body = body
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
         }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        // 初回だけ、アクセシビリティの許可を求める画面を出す（許可が無いと、ポインタもクリックも Mac に入らない）
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(opts)
+        receiver.onSetLogin = { [weak self] in self?.setLogin(true, fromPhone: true) }
+        // スリープから戻った時（改善点 2）
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                self?.receiver.didWake()
+            }
+        }
+        // アプリケーションのフォルダへ移して開き直した後：「ログインした時に開く」を新しい場所で登録し直す
+        if defaults.bool(forKey: "reRegisterLogin.v1"), AppPlace.isInApplications {
+            defaults.set(false, forKey: "reRegisterLogin.v1")
+            if SMAppService.mainApp.status == .enabled {
+                try? SMAppService.mainApp.unregister()
+                setLogin(true)
+            }
+        }
         receiver.start()
+        setupSteps()
         refresh()
-        askLoginOnce()
+        // 許可の画面を一度に重ねて出さない（2026-12-02 点検の改善点 6）。はじめての時・許可が無い時・アプリの場所が仮の時は、
+        // はじめの設定の窓を出し、許可はそこから 1 つずつ求める。通知の許可は窓を閉じた後に聞く
+        if !defaults.bool(forKey: "setupShown.v1") || !AXIsProcessTrusted() || !AppPlace.isInApplications {
+            defaults.set(true, forKey: "setupShown.v1")
+            setup.onClose = { UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in } }
+            showSetup()
+        } else {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
     }
 
-    /// 初回だけ：ログインした時に開くかを聞く（急に効かなくなった時、受け手が動いていないと使えない）
-    private func askLoginOnce() {
-        guard !defaults.bool(forKey: "askedLogin.v1"), SMAppService.mainApp.status != .enabled else { return }
-        defaults.set(true, forKey: "askedLogin.v1")
-        let a = NSAlert()
-        a.messageText = tr("ログインした時に \(ReceiverConfig.current.appName) の受け手を開きますか？", "Open \(ReceiverConfig.current.appName) at login?")
-        a.informativeText = tr("MacBook のトラックパッドやキーボードが急に効かなくなった時、受け手が動いていれば iPhone で操作を続けられます。おすすめは「開く」です（あとでメニューから変えられます）。", "If your Mac's trackpad or keyboard suddenly stops working, you can keep controlling it from your iPhone as long as this app is running. We recommend \"Open\" (you can change this later from the menu).")
-        a.addButton(withTitle: tr("開く", "Open"))
-        a.addButton(withTitle: tr("開かない", "Don't Open"))
-        NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn { setLogin(true) }
+    /// アプリをもう一度開いた時（メニューバーの印が見えない人の逃げ道）：はじめの設定の窓を出す
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSetup()
+        return false
     }
 
-    private func setLogin(_ on: Bool) {
+    private var menuSymbol: String { ReceiverConfig.current.groupMode ? "person.2" : "hand.point.up.left" }
+
+    private func setupSteps() {
+        let app = ReceiverConfig.current.appName
+        setup.steps = [
+            .init(title: tr("アプリケーションのフォルダに入れる", "Move to the Applications folder"),
+                  detail: tr("ダウンロードのフォルダのままだと、ログインした時に開けないことがあります。押すと移して開き直します（ダウンロードにある方は、後で消してかまいません）。",
+                             "If it stays in Downloads, it may not open at login. Click to move it and reopen (you can delete the copy in Downloads afterward)."),
+                  button: tr("移して開き直す", "Move and Reopen"),
+                  done: { AppPlace.isInApplications },
+                  action: { [weak self] in self?.moveToApplications() }),
+            .init(title: tr("アクセシビリティを許可する", "Allow Accessibility"),
+                  detail: tr("許可が無いと、iPhone の指が Mac に届きません。押すと「システム設定」が開くので、\(app) を入にしてください。",
+                             "Without this, your iPhone can't move the pointer or type. Click to open System Settings, then turn on \(app)."),
+                  button: tr("設定を開く", "Open Settings"),
+                  done: { AXIsProcessTrusted() },
+                  action: { [weak self] in
+                      let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                      _ = AXIsProcessTrustedWithOptions(opts)
+                      self?.openAccessibility()
+                  }),
+            .init(title: tr("ログインした時に開く", "Open at login"),
+                  detail: tr("再起動の後も \(app) が動いているように。動いていないと、トラックパッドが効かない時に使えません。",
+                             "So \(app) is running after a restart. If it isn't running, you can't use it when your trackpad stops working."),
+                  button: tr("入にする", "Turn On"),
+                  done: { SMAppService.mainApp.status == .enabled },
+                  action: { [weak self] in self?.setLogin(true) }),
+            .init(title: tr("iPhone を登録する", "Register your iPhone"),
+                  detail: tr("iPhone の \(app)（App Store・無料）で QR を読み、両方に出る 6 桁が同じなら Mac で「登録する」を押します。",
+                             "In \(app) on your iPhone (free on the App Store), scan the QR code. If the 6 digits match on both, click \"Register\" on the Mac."),
+                  button: tr("QR を出す", "Show QR Code"),
+                  done: { [weak self] in !(self?.receiver.devices.devices.isEmpty ?? true) },
+                  action: { [weak self] in self?.showQR() }),
+        ]
+    }
+
+    @objc private func showSetup() { setup.show(symbol: menuSymbol) }
+
+    private func moveToApplications() {
+        if let err = AppPlace.moveToApplications(log: { [weak self] in self?.receiver.trace.note($0) }) {
+            let a = NSAlert()
+            a.messageText = tr("アプリケーションのフォルダへ移せませんでした", "Couldn't move to the Applications folder")
+            a.informativeText = tr("Finder で「\(Bundle.main.bundleURL.lastPathComponent)」を「アプリケーション」へドラッグしてから、開き直してください。\n\n（理由：\(err)）",
+                                   "In Finder, drag \"\(Bundle.main.bundleURL.lastPathComponent)\" to Applications, then open it again.\n\n(Reason: \(err))")
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+        }
+    }
+
+    private func setLogin(_ on: Bool, fromPhone: Bool = false) {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            receiver.trace.note("login item \(on ? "register" : "unregister") ok status=\(SMAppService.mainApp.status.rawValue)")
         } catch {
             receiver.trace.note("login item \(on ? "register" : "unregister") failed: \(error.localizedDescription)")
+            // 黙って失敗しない（2026-12-02 点検の改善点 3）。iPhone からの頼みの時は、窓を出さず状態だけ iPhone へ返す
+            if on, !fromPhone {
+                let a = NSAlert()
+                a.messageText = tr("「ログインした時に開く」を入にできませんでした", "Couldn't turn on Open at Login")
+                a.informativeText = tr("「システム設定」→「一般」→「ログイン項目と機能拡張」で \(ReceiverConfig.current.appName) を足すか、入にしてください。\n\n（理由：\(error.localizedDescription)）",
+                                       "In System Settings → General → Login Items & Extensions, add or turn on \(ReceiverConfig.current.appName).\n\n(Reason: \(error.localizedDescription))")
+                a.addButton(withTitle: tr("設定を開く", "Open Settings"))
+                a.addButton(withTitle: tr("閉じる", "Close"))
+                NSApp.activate(ignoringOtherApps: true)
+                if a.runModal() == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
+            }
         }
+        if on, SMAppService.mainApp.status == .requiresApproval, !fromPhone { SMAppService.openSystemSettingsLoginItems() }
         refresh()
+        setup.refresh()
+    }
+
+    @objc private func fixLogin() {
+        if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() } else { setLogin(true) }
     }
 
     @objc private func toggleLogin() { setLogin(SMAppService.mainApp.status != .enabled) }
@@ -938,8 +1058,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func refresh() {
         let trusted = AXIsProcessTrusted()
         // メニューバーの印：Control は手・Team Trackpad は人（2 つ同時に動いても見分けられるように。11/29）
-        let sym = ReceiverConfig.current.groupMode ? "person.2" : "hand.point.up.left"
-        item.button?.image = NSImage(systemSymbolName: receiver.connected ? sym + ".fill" : sym,
+        // 許可が無い時は注意の印にする（つながっていても指が届かない。2026-12-02 点検の改善点 1）
+        let sym = menuSymbol
+        item.button?.image = NSImage(systemSymbolName: !trusted ? "exclamationmark.triangle" : (receiver.connected ? sym + ".fill" : sym),
                                      accessibilityDescription: ReceiverConfig.current.appName)
         statusLine.title = receiver.status
         if ReceiverConfig.current.groupMode {
@@ -968,7 +1089,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         axLine.title = trusted ? tr("アクセシビリティ：許可あり", "Accessibility: allowed") : tr("★アクセシビリティの許可がありません（押すと設定を開きます）", "★Accessibility permission is missing (click to open Settings)")
         axLine.isEnabled = !trusted
         invertItem.state = receiver.injector.invertScroll ? .on : .off
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        let loginStatus = SMAppService.mainApp.status
+        loginItem.state = loginStatus == .enabled ? .on : .off
+        loginWarnLine.isHidden = loginStatus == .enabled
+        loginWarnLine.title = loginStatus == .requiresApproval
+            ? tr("★ログインした時に開く：システム設定での許可が要ります（押すと設定を開きます）", "★Open at Login needs approval in System Settings (click to open)")
+            : tr("★ログインした時に開く：切（再起動の後は使えません。押すと入にします）", "★Open at Login is off (won't work after a restart; click to turn on)")
         let sub = NSMenu()
         let fmt = DateFormatter(); fmt.dateFormat = "M/d HH:mm"
         if receiver.devices.devices.isEmpty {

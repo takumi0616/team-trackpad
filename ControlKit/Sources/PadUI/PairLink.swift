@@ -37,6 +37,8 @@ public final class PairStore {
         var added: Date
         public var lastConnected: Date?
         public var lastKind: String?
+        /// 最後につないだ時の Mac の備えの状態（"ax=1;login=1;…"。2026-12-02 点検の改善点 1。前の版の履歴には無い）
+        public var lastStatus: String?
         var pairing: PairingPayload? { PairingPayload.decode(payload) }
         public var name: String { pairing?.name ?? "（読めません）" }
         /// この iPhone だけの鍵で登録した相手か（前の版の QR で組んだ相手は false）
@@ -56,7 +58,7 @@ public final class PairStore {
         var list = secrets.getString(account: Self.padHistoryAccount).flatMap { try? JSONDecoder().decode([SavedPeer].self, from: Data($0.utf8)) } ?? []
         // 前の版から：履歴が無くて、いまの相手だけある時は、それを 1 件目にする
         if list.isEmpty, let cur = secrets.getString(account: Self.padPairingAccount), let p = PairingPayload.decode(cur), let id = Self.peerID(p) {
-            list = [SavedPeer(id: id, payload: cur, added: Date(), lastConnected: nil, lastKind: nil)]
+            list = [SavedPeer(id: id, payload: cur, added: Date(), lastConnected: nil, lastKind: nil, lastStatus: nil)]
             saveHistory(list)
         }
         return list.sorted { ($0.lastConnected ?? $0.added) > ($1.lastConnected ?? $1.added) }
@@ -73,7 +75,7 @@ public final class PairStore {
         if let i = list.firstIndex(where: { $0.id == id }) {
             list[i].payload = p.encoded()
         } else {
-            list.append(SavedPeer(id: id, payload: p.encoded(), added: Date(), lastConnected: nil, lastKind: nil))
+            list.append(SavedPeer(id: id, payload: p.encoded(), added: Date(), lastConnected: nil, lastKind: nil, lastStatus: nil))
         }
         saveHistory(list)
     }
@@ -90,6 +92,15 @@ public final class PairStore {
         var list = history
         guard let i = list.firstIndex(where: { $0.id == id }) else { return }
         list[i].lastConnected = Date(); list[i].lastKind = kind
+        saveHistory(list)
+    }
+
+    /// Mac から届いた備えの状態を、いまの相手の履歴に残す（ホームの「備え」の行に出す）
+    func noteStatus(_ raw: String) {
+        guard let p = savedPairing, let id = Self.peerID(p) else { return }
+        var list = history
+        guard let i = list.firstIndex(where: { $0.id == id }), list[i].lastStatus != raw else { return }
+        list[i].lastStatus = raw
         saveHistory(list)
     }
 
@@ -186,6 +197,12 @@ public final class PadRole: ObservableObject {
     private var retries = 0
     /// 一度でもつながった（その後に見つからない時は、あきらめずに探し続ける＝画面役を後から起こしてもつながる）
     private var everConnected = false
+    /// 「つなぐ」を押した時刻。初めの 45 秒は、見つからなくても自動で探し直す（2026-12-02 点検の改善点 4：
+    /// Mac の起動の直後など、受け手がまだ待っていない時に、1 回で赤い文を出して止まっていた）
+    private var connectStarted = Date()
+    static let firstSearchWindow: TimeInterval = 45
+    /// 初めの探しの何回目か（画面に出す。0 は 1 回目）
+    @Published private(set) var searchAttempt = 0
     /// 画面役から最後に何か届いた時刻（画面役は 1 秒ごとに状態を送る）
     private var lastHeard = Date()
 
@@ -200,6 +217,15 @@ public final class PadRole: ObservableObject {
         myColor = GroupCommand.colors.first
         floor = .you
         phase = .connected
+        // -KN_MOCK_MACSTATUS "ax=1;login=0;lock=1;apps=1"：Mac の備えの注意の帯の見本
+        if let raw = UserDefaults.standard.string(forKey: "KN_MOCK_MACSTATUS") {
+            var d: [String: String] = [:]
+            for kv in raw.split(separator: ";") {
+                let p = kv.split(separator: "=", maxSplits: 1).map(String.init)
+                if p.count == 2 { d[p[0]] = p[1] }
+            }
+            macStatus = d
+        }
     }
 
     var showsSurface: Bool {
@@ -216,6 +242,8 @@ public final class PadRole: ObservableObject {
         Diag.opened("pad-connect")
         wantConnected = true
         retries = 0
+        searchAttempt = 0
+        connectStarted = Date()
         kickedNote = nil
         dial()
     }
@@ -260,6 +288,17 @@ public final class PadRole: ObservableObject {
                 let notFound = tr("\(w)が見つかりません", "\(w) not found")
                 if case .reconnecting = self.phase { self.scheduleRetry(notFound) }
                 else if self.everConnected { self.phase = .reconnecting(notFound); self.scheduleRetry(notFound) }
+                else if Date().timeIntervalSince(self.connectStarted) < Self.firstSearchWindow {
+                    // 初めの 45 秒は、赤い文を出さずに探し直す
+                    self.searchAttempt += 1
+                    Diag.log("pad first search retry \(self.searchAttempt)")
+                    let token = self.dialToken
+                    Task {
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        guard self.wantConnected, token == self.dialToken else { return }
+                        self.dial()
+                    }
+                }
                 else if p.isGroup { self.wantConnected = false; self.phase = .failed(tr("Mac が見つかりません。Mac のそばで、Bluetooth が入か確かめてください。Mac で「みんなで使う」を終えた後は、新しい参加の QR を読んでください", "Can't find your Mac. Stay close to it and check that Bluetooth is on. If \"Use together\" has ended on the Mac, scan a new join QR code.")) }
                 else { self.wantConnected = false; self.phase = .failed(tr("\(w)が見つかりません。\(w)で \(PadBrand.appName) が動いているか、Bluetooth が入か、同じ Wi-Fi（または Tailscale）か確かめてください。初めての時は「ローカルネットワーク」の許可の後に、もう一度「つなぐ」を押してください", "\(w) not found. Check that \(PadBrand.appName) is running on \(w), that Bluetooth is on, and that you're on the same Wi-Fi (or Tailscale). The first time, allow \"Local Network\", then tap \"Connect\" again.")) }
                 return
@@ -293,6 +332,12 @@ public final class PadRole: ObservableObject {
                     for kv in c.dropFirst(PairingCommand.statusPrefix.count).split(separator: ";") {
                         let p = kv.split(separator: "=", maxSplits: 1).map(String.init)
                         if p.count == 2 { d[p[0]] = p[1] }
+                    }
+                    if d != self.macStatus {
+                        let raw = String(c.dropFirst(PairingCommand.statusPrefix.count))
+                        self.store.noteStatus(raw)
+                        // 備えの状態と、画面に出す注意（欄の名前だけ。中身の文は書かない）
+                        Diag.log("pad macstatus \(raw) issues=\(MacReadiness(d).issues(guest: self.isGuest).map(\.id).joined(separator: ","))")
                     }
                     self.macStatus = d
                 }
@@ -425,6 +470,15 @@ public final class PadRole: ObservableObject {
             self.dial()
         }
     }
+
+    /// Mac の「ログインした時に開く」を入にしてもらう（登録した Mac だけ。Mac が入にすると、状態が 1 秒以内に届き直す）
+    func askMacLoginOn() {
+        Diag.log("pad ask mac login on")
+        conn?.send(.command(PairingCommand.setLogin))
+    }
+
+    /// 参加の QR で入った相手か（その Mac の備えは、持ち主の物なので口を出さない）
+    var isGuest: Bool { store.savedPairing?.isGroup == true }
 
     func send(_ ms: [PeerMessage]) {
         guard let c = conn else { return }

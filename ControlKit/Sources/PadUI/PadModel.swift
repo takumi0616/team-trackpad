@@ -81,5 +81,7 @@ public enum PadLaunch {
     }
     /// -KN_ROUTE <画面>：起動してすぐ開く画面（撮影用。見本の時だけ効く）
     public static var route: String { mock ? (UserDefaults.standard.string(forKey: "KN_ROUTE") ?? "") : "" }
+    /// -KN_AUTOCONNECT 1：起動してすぐ、選んでいる Mac へつなぐ（検証用の SE での試し用。2026-12-02）
+    public static var autoConnect: Bool { UserDefaults.standard.bool(forKey: "KN_AUTOCONNECT") }
 }
 #endif

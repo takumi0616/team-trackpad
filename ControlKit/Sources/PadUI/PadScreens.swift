@@ -59,7 +59,14 @@ public struct PadRoleView: View {
             Section {
                 switch role.phase {
                 case .idle: Text(role.hasPairing ? tr("前に組にした\(PadBrand.peerWord)へつなげます", "Connect to the \(PadBrand.peerWord) you paired with before") : tr("まだ\(PadBrand.peerWord)と組になっていません", "Not paired with a \(PadBrand.peerWord) yet")).foregroundStyle(.secondary)
-                case .connecting: HStack { ProgressView(); Text(tr("\(role.peerName) へ Bluetooth でつないでいます…", "Connecting to \(role.peerName) over Bluetooth…")) }
+                case .connecting:
+                    HStack { ProgressView(); Text(tr("\(role.peerName) へ Bluetooth でつないでいます…", "Connecting to \(role.peerName) over Bluetooth…")) }
+                    if role.searchAttempt > 0 {
+                        // 初めの 45 秒は自動で探し直す（2026-12-02 点検の改善点 4）
+                        Text(tr("まだ見つかりません。探し続けています（\(role.searchAttempt + 1) 回目）。Mac の電源が入っていて、\(PadBrand.appName) が動いているか確かめてください。",
+                                "Not found yet. Still searching (attempt \(role.searchAttempt + 1)). Check that the Mac is on and \(PadBrand.appName) is running."))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 case .failed(let m): Text(m).foregroundStyle(.red)
                 case .connected, .reconnecting: EmptyView()
                 }
@@ -115,6 +122,7 @@ struct PadSurfaceScreen: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 6)
             if role.floor != .alone || role.busyNote != nil { floorBar }
+            MacReadinessBanner(role: role)
             PadSurface(role: role)
                 .background(Color(white: 0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -181,7 +189,9 @@ struct PadKeyBar: View {
                 }
                 .padding(.horizontal, 8)
             }
-            ComposeField(onCompose: { role.send([.composing($0)]) },
+            // Mac に鍵がかかっている間は、打った字を iPhone の欄でも隠す（パスワードを打つため。2026-12-02 点検の改善点 2）
+            ComposeField(secure: MacReadiness(role.macStatus).locked == true,
+                         onCompose: { role.send([.composing($0)]) },
                          onCommit: { role.send([.text($0)]); releaseSticky() },
                          onKey: { k in role.send([.key(keysym: k, down: true), .key(keysym: k, down: false)]); releaseSticky() })
                 .frame(height: 36)
@@ -213,6 +223,7 @@ struct PadKeyBar: View {
 
 /// 文字の欄（変換の途中は composing で画面役に見せ、確定したら text で送って欄を空にする）
 struct ComposeField: UIViewRepresentable {
+    var secure = false
     let onCompose: (String) -> Void
     let onCommit: (String) -> Void
     let onKey: (UInt32) -> Void
@@ -237,6 +248,10 @@ struct ComposeField: UIViewRepresentable {
     func updateUIView(_ f: ComposeTextField, context: Context) {
         context.coordinator.parent = self
         f.onEmptyBackspace = { onKey(KeyMap.XK.BackSpace) }
+        if f.isSecureTextEntry != secure {
+            f.isSecureTextEntry = secure
+            f.placeholder = secure ? tr("Mac のパスワードをここで打ちます（隠して送ります）", "Type the Mac's password here (hidden)") : tr("ここで打つと相手に届きます", "Type here to send it to the other device")
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
