@@ -17,11 +17,12 @@ public final class PadModel: ObservableObject {
     public static func deviceDisplayName() -> String {
         var sys = utsname(); uname(&sys)
         let id = withUnsafeBytes(of: &sys.machine) { p in String(decoding: p.prefix(while: { $0 != 0 }), as: UTF8.self) }
+        // 英語の端末では英語の書き方に（2026-12-04 点検の改善点 10）
         switch id {
-        case "iPhone12,8": return "iPhone SE（第 2 世代）"
-        case "iPhone14,6": return "iPhone SE（第 3 世代）"
+        case "iPhone12,8": return tr("iPhone SE（第 2 世代）", "iPhone SE (2nd generation)")
+        case "iPhone14,6": return tr("iPhone SE（第 3 世代）", "iPhone SE (3rd generation)")
         case "iPhone18,5": return "iPhone 17e"
-        default: return id.hasPrefix("iPhone") ? "iPhone（\(id)）" : UIDevice.current.model
+        default: return id.hasPrefix("iPhone") ? tr("iPhone（\(id)）", "iPhone (\(id))") : UIDevice.current.model
         }
     }
 

@@ -67,12 +67,14 @@ struct TeamOnboardingView: View {
             .padding(.horizontal, 28)
             if link {
                 // Mac で開く頁（使い方と Mac 用のダウンロード）。AirDrop で Mac へ送ると、そのまま Mac で開く
+                // 住所を Mac のブラウザで打つのが主・AirDrop は補助（2026-12-04 点検・前回の 20）
                 VStack(spacing: 8) {
-                    Text(TeamPrefs.siteLabel).font(.callout.monospaced()).textSelection(.enabled)
+                    Text(tr("Mac のブラウザで打つ住所", "Type this address in the Mac's browser")).font(.footnote).foregroundStyle(.secondary)
+                    Text(TeamPrefs.siteLabel).font(.title3.monospaced().weight(.semibold)).textSelection(.enabled)
                     ShareLink(item: TeamPrefs.siteURL) {
-                        Label(tr("Mac へ送る（AirDrop など）", "Send to Mac (AirDrop etc.)"), systemImage: "square.and.arrow.up")
+                        Label(tr("AirDrop などで Mac へ送る", "Send to Mac with AirDrop"), systemImage: "square.and.arrow.up").font(.footnote)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderless)
                     .accessibilityIdentifier("onboarding-send-url")
                 }
             }

@@ -18,20 +18,40 @@ final class PointerOverlay {
     private var windows: [NSWindow] = []
     private var last: [Mark] = []
     private var screensKey = ""
+    private var screenObserver: NSObjectProtocol?
+
+    init() {
+        // 画面をつなぐ・外す・並びを替えた時は、窓を作り直す（2026-12-04 点検 13：前は印が動くまで古い画面の大きさのままだった）
+        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.screensChanged() }
+        }
+    }
 
     func update(_ marks: [Mark]) {
         guard marks != last else { return }
         last = marks
         if marks.isEmpty {
-            windows.forEach { $0.orderOut(nil) }
+            windows.forEach { $0.orderOut(nil); ($0.contentView as? MarkView)?.show([]) }
             return
         }
         rebuildIfNeeded()
+        // 2026-12-04 点検 13：その画面の印が変わった窓の、変わった所だけ描き直す（前は動くたびに全部の画面の窓を丸ごと描き直していた）
         for w in windows {
-            (w.contentView as? MarkView)?.marks = marks
-            w.contentView?.needsDisplay = true
+            (w.contentView as? MarkView)?.show(marks)
             if !w.isVisible { w.orderFrontRegardless() }
         }
+    }
+
+    private func screensChanged() {
+        screensKey = ""
+        if last.isEmpty {
+            windows.forEach { $0.orderOut(nil) }
+            windows = []
+            return
+        }
+        let m = last
+        last = []
+        update(m)
     }
 
     private func rebuildIfNeeded() {
@@ -52,22 +72,43 @@ final class PointerOverlay {
             v.screenFrame = s.frame
             w.contentView = v
             w.setFrame(s.frame, display: false)
+            v.needsDisplay = true
             return w
         }
     }
 
     final class MarkView: NSView {
-        var marks: [Mark] = []
+        private(set) var marks: [Mark] = []
         var screenFrame: NSRect = .zero
         override var isFlipped: Bool { false }
 
-        override func draw(_ dirty: NSRect) {
-            // CG（主の画面の左上が原点）→ AppKit（主の画面の左下が原点）→ この画面の中
+        /// CG（主の画面の左上が原点）→ AppKit（主の画面の左下が原点）→ この画面の中
+        private func local(_ pos: CGPoint) -> NSPoint {
             let mainH = NSScreen.screens.first?.frame.height ?? 0
+            return NSPoint(x: pos.x - screenFrame.minX, y: (mainH - pos.y) - screenFrame.minY)
+        }
+
+        /// 1 つの印が描く範囲（丸と名前の札が収まる広さ。名前は 24 字まで）
+        private func area(_ m: Mark) -> NSRect {
+            let p = local(m.pos)
+            return NSRect(x: p.x - 14, y: p.y - 32, width: 460, height: 48)
+        }
+
+        /// この画面にかかる印だけを持ち、変わった印の所だけ描き直す
+        func show(_ all: [Mark]) {
+            let mine = all.filter { bounds.insetBy(dx: -40, dy: -40).contains(local($0.pos)) }
+            guard mine != marks else { return }
+            let changed = marks.filter { !mine.contains($0) } + mine.filter { !marks.contains($0) }
+            marks = mine
+            for m in changed { setNeedsDisplay(area(m)) }
+        }
+
+        override func draw(_ dirty: NSRect) {
+            // 描き直す所を透明に戻してから描く（一部だけ描き直すので、前の印の跡を残さない）
+            NSColor.clear.set()
+            dirty.fill(using: .copy)
             for m in marks {
-                let ax = m.pos.x, ay = mainH - m.pos.y
-                let p = NSPoint(x: ax - screenFrame.minX, y: ay - screenFrame.minY)
-                guard bounds.insetBy(dx: -40, dy: -40).contains(p) else { continue }
+                let p = local(m.pos)
                 let color = NSColor(hex: m.color) ?? .systemBlue
                 if !m.holder {
                     // 印：色の丸（白いふち）＋真ん中の白い点＝どこを指しているか分かる

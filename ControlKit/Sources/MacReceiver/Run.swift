@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import ServiceManagement
 import ControlCore
 
 /// Mac の受け手の違い（Control＝本人専用・Team Trackpad＝公開用。2026-11-29 本人「Control はそのまま自分用」「team trackpad としてアプリ化」）
@@ -42,6 +43,16 @@ public struct ReceiverConfig: Sendable {
 public func runReceiver(_ config: ReceiverConfig) -> Never {
     ReceiverConfig.current = config
     runSelfTests()
+    // 外から「ログインした時に開く」を入れる・様子を見る（2026-12-03・本人「macbookにteamtrackpadを常駐させておいて」）。
+    // `open <受け手>.app --args --login-item-on` で入れて、そのまま動き続ける。`--login-item-status` は様子を出して終わる
+    if CommandLine.arguments.contains("--login-item-status") {
+        let st = SMAppService.mainApp.status
+        print("login item: \(st == .enabled ? "入" : st == .requiresApproval ? "システム設定での許可待ち" : st == .notFound ? "未登録" : "切")（\(st.rawValue)）")
+        fflush(stdout); exit(0)
+    }
+    if CommandLine.arguments.contains("--login-item-on"), SMAppService.mainApp.status != .enabled {
+        try? SMAppService.mainApp.register()
+    }
     let app = NSApplication.shared
     let delegate = MainActor.assumeIsolated { AppDelegate() }
     app.delegate = delegate

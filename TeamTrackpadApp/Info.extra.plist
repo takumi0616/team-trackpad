@@ -1,10 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 2026-12-04：Team は Wi-Fi で探さないので NSBonjourServices を外した。いまは使われない（INFOPLIST_FILE が指さない）。
+     tools/team_public_export.sh が写すので、空のまま置いておく -->
 <plist version="1.0">
-<dict>
-	<key>NSBonjourServices</key>
-	<array>
-		<string>_controlpad._tcp</string>
-	</array>
-</dict>
+<dict/>
 </plist>

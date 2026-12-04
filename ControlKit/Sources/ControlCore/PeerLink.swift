@@ -78,6 +78,8 @@ public final class PeerConnection: @unchecked Sendable {
 
     public var onMessage: ((PeerMessage) -> Void)?
     public var onState: ((State) -> Void)?
+    /// 相手の最初の段（印＋乱数）が届いた時（つなぎに行く側。鍵が合わずに答えが来ない＝断られたのを見分けるため。2026-12-04）
+    public var onPeerNonce: (() -> Void)?
     public let label: String
     /// 運び手の種類（"wifi"・"ble"）
     public var kind: String { transport.kind }
@@ -124,6 +126,11 @@ public final class PeerConnection: @unchecked Sendable {
 
     public func cancel() { queue.async { self.finish(.closed) } }
 
+    /// 受け口を外す（つなぎの競争に負けた線が、競争の決めを握ったまま残らないように。2026-12-04 点検の改善点 4）
+    public func detach() { queue.async { self.onState = nil; self.onMessage = nil; self.onPeerNonce = nil } }
+    /// 競争の受け口だけ外す（勝った線。onState と onMessage は使う側が付け直す）
+    func clearDialHooks() { queue.async { self.onPeerNonce = nil } }
+
     private func consume(_ d: Data) {
         var input = d
         // 相手の乱数がまだ：最初の 20 バイト（印＋乱数）を待つ。待つ側は、乱数の後も最初の暗号文が開けるまで session が無いので、
@@ -132,13 +139,14 @@ public final class PeerConnection: @unchecked Sendable {
             handshakeBuf.append(input)
             input = Data()
             guard handshakeBuf.count >= 20 else { return }
-            guard handshakeBuf.prefix(4) == Data("CTL1".utf8) else { finish(.failed("相手が違います")); return }
+            guard handshakeBuf.prefix(4) == Data("CTL1".utf8) else { finish(.failed(tr("相手が違います", "Unexpected peer"))); return }
             let nonce = handshakeBuf.subdata(in: handshakeBuf.startIndex + 4 ..< handshakeBuf.startIndex + 20)
             input = Data(handshakeBuf.dropFirst(20))
             handshakeBuf = Data()
             theirNonce = nonce
             if isInitiator {
-                guard let k = keys().first else { finish(.failed("鍵がありません")); return }
+                onPeerNonce?()
+                guard let k = keys().first else { finish(.failed(tr("鍵がありません", "No key"))); return }
                 session = SecureSession(psk: k.key, initiatorNonce: myNonce, responderNonce: nonce, isInitiator: true)
                 keyID = k.id
                 confirmCode = SecureSession.confirmCode(psk: k.key, initiatorNonce: myNonce, responderNonce: nonce)
@@ -174,7 +182,8 @@ public final class PeerConnection: @unchecked Sendable {
                 if let m = PeerCodec.decode(plain) { onMessage?(m) }
             }
         } catch {
-            finish(.failed("合言葉が合いません（ペアリングをやり直してください）"))
+            // 英語の端末でも読めるように（2026-12-04 点検の改善点 10）
+            finish(.failed(tr("合言葉が合いません（登録をやり直してください）", "The keys don't match (register again)")))
         }
     }
 
@@ -246,8 +255,8 @@ public final class PeerListener: @unchecked Sendable {
             l.service = NWListener.Service(name: name, type: PeerNet.bonjourType)
             l.stateUpdateHandler = { [weak self] st in
                 switch st {
-                case .ready: self?.onState?("待っています")
-                case .failed(let e): self?.onState?("待ち受けに失敗：\(e)")
+                case .ready: self?.onState?(tr("待っています", "Waiting"))
+                case .failed(let e): self?.onState?(tr("待ち受けに失敗：\(e)", "Couldn't listen: \(e)"))
                 default: break
                 }
             }
@@ -259,7 +268,7 @@ public final class PeerListener: @unchecked Sendable {
             l.start(queue: queue)
             listener = l
         } catch {
-            onState?("待ち受けを始められません：\(error)")
+            onState?(tr("待ち受けを始められません：\(error)", "Can't start listening: \(error)"))
         }
     }
 
@@ -325,7 +334,15 @@ final class DialRace: @unchecked Sendable {
     private let count: Int
     var conns: [PeerConnection] = []
     var onDecide: ((PeerConnection?) -> Void)?
+    /// Bluetooth で決まった時の、つながらなかった理由（PeerDial.dialBLE）
+    private var _unavailable: BLEUnavailable?
+    private var _rejected = false
     init(count: Int) { self.count = count }
+
+    var unavailable: BLEUnavailable? { lock.lock(); defer { lock.unlock() }; return _unavailable }
+    var rejected: Bool { lock.lock(); defer { lock.unlock() }; return _rejected }
+    func noteUnavailable(_ r: BLEUnavailable) { lock.lock(); if !decided { _unavailable = r }; lock.unlock() }
+    func noteRejected() { lock.lock(); if !decided { _rejected = true }; lock.unlock() }
 
     func won(_ pc: PeerConnection) { decide(pc) }
     func lost(_ pc: PeerConnection) {
@@ -344,9 +361,13 @@ final class DialRace: @unchecked Sendable {
         let others = conns.filter { $0 !== winner }
         let done = onDecide
         onDecide = nil
+        // 線を手放す（前は決めた後も線を握り、線の受け口も競争を握っていたので、つながらなかった試しごとに
+        // 線と Bluetooth の部品が残っていた。2026-12-04 点検の改善点 4）
+        conns = []
         lock.unlock()
-        // 負けた線を閉じる（閉じた知らせが lost に来ても、もう決まっているので何もしない）
-        others.forEach { $0.cancel() }
+        // 負けた線を閉じて、受け口も外す（閉じた知らせが lost に来ても、もう決まっているので何もしない）
+        others.forEach { $0.cancel(); $0.detach() }
+        winner?.clearDialHooks()
         done?(winner)
     }
 }

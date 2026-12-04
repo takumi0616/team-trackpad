@@ -31,6 +31,10 @@ final class ExposeWatch {
         }
     }
 
+    /// 付け直す（アクセシビリティの許可が入った・外れた時。2026-12-04 点検 12：前は起動の時と Dock の立ち上げ直しの時だけで、
+    /// 後から許可を入れても、受け手を開き直すまで自分の覚えで代わりにしていた）
+    func reattach() { attach() }
+
     private func attach() {
         if let o = observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(o), .defaultMode) }
         observer = nil; watching = false; axState = .none

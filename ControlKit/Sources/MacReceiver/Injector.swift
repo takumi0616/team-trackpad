@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import Carbon
 import CoreGraphics
 import ControlCore
 
@@ -25,11 +26,25 @@ final class Injector {
     /// 指の 1pt → 画面の何 pt 動かすか（スクロール）
     var scrollGain = 1.0
 
-    var location: CGPoint { CGEvent(source: nil)?.location ?? .zero }
+    /// 今のキー配列での「字→キーの番号」（2026-12-04 点検 3）
+    private let layout = KeyLayoutMap()
+    /// 番が移って飛ばした先（2026-12-04 点検 7：飛ばした直後は、本物のポインタの位置がまだ前のままのことがあり、
+    /// 直後のクリックが前の人の所で押されていた。飛ばしてから少しの間は、自分で覚えた位置を使う）
+    private var jumped: (p: CGPoint, at: TimeInterval)?
+    private static let jumpHold = 0.3
+
+    var location: CGPoint {
+        if let j = jumped, ProcessInfo.processInfo.systemUptime - j.at < Self.jumpHold { return j.p }
+        return CGEvent(source: nil)?.location ?? .zero
+    }
     /// どれかのボタンを押している最中か（何人かで使う時、押している間は順番を渡さない）
     var anyPressed: Bool { !pressed.isEmpty }
     /// 本物のポインタをそこへ動かす（順番が移った人の印の所へ）
-    func jump(to p: CGPoint) { moveTo(p) }
+    func jump(to p: CGPoint) {
+        let q = clamp(p)
+        moveTo(q)
+        jumped = (q, ProcessInfo.processInfo.systemUptime)
+    }
     func clampPoint(_ p: CGPoint) -> CGPoint { clamp(p) }
 
     private func post(_ e: CGEvent?) { e?.post(tap: .cghidEventTap) }
@@ -103,6 +118,8 @@ final class Injector {
 
     private func moveTo(_ target: CGPoint, dx: Double = 0, dy: Double = 0) {
         let p = clamp(target)
+        // 飛ばした直後に続けて動いた時は、覚えた位置も一緒に進める（時刻は飛ばした時のまま＝すぐ本物の位置へ戻る）
+        if let j = jumped { jumped = ProcessInfo.processInfo.systemUptime - j.at < Self.jumpHold ? (p, j.at) : nil }
         let type: CGEventType, btn: CGMouseButton
         if pressed.contains(1) { type = .leftMouseDragged; btn = .left }
         else if pressed.contains(2) { type = .rightMouseDragged; btn = .right }
@@ -229,7 +246,10 @@ final class Injector {
         guard (0x20...0x7e).contains(ks), let u = Unicode.Scalar(ks) else { return }
         let ch = Character(u)
         let lower = Character(String(ch).lowercased())
-        let code = MacKeys.ansi[lower] ?? MacKeys.ansi[ch] ?? 0
+        // 2026-12-04 点検 3：⌘ の組み合わせを、いつも US の位置で送っていた（AZERTY・Dvorak などで別のキーになる）。
+        // 今のキー配列から引き、引けない時だけ US の位置へ落とす
+        let cmd = flags.contains(.maskCommand)
+        let code = layout.code(lower, command: cmd) ?? layout.code(ch, command: cmd) ?? MacKeys.ansi[lower] ?? MacKeys.ansi[ch] ?? 0
         let e = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down)
         let commandLike: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate]
         if flags.intersection(commandLike).isEmpty {
@@ -257,12 +277,34 @@ final class Injector {
         flush()
     }
 
+    // ---- 貼り付けの前のクリップボード（2026-12-04 点検 2）。
+    // 前は字だけを控え、英字と日本語が交じって続けて貼ると、2 回目が 1 回目に入れた字を「元」と覚えて、本人の写した物が消えていた。
+    // いまは：戻すのを待つ間は最初の控えを保って戻す時刻を延ばす・全部の種類を控える・本人が新しく写していたら戻さない・元が空なら空に戻す
+    private var clipSaved: [[NSPasteboard.PasteboardType: Data]]?
+    private var clipOwnChange = -1
+    private var clipRestore: DispatchWorkItem?
+    /// 履歴を取るアプリに「一時の物・見せない物」と伝える印（nspasteboard.org の決まり）
+    private static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    private static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+
     private func paste(_ text: String) {
         let pb = NSPasteboard.general
-        let saved = pb.string(forType: .string)
+        // 控えるのは、戻すのを待っていない時と、待つ間に本人が新しく写した時だけ（自分が入れた字は控えない）
+        if clipSaved == nil || pb.changeCount != clipOwnChange {
+            clipSaved = (pb.pasteboardItems ?? []).map { item in
+                var d: [NSPasteboard.PasteboardType: Data] = [:]
+                for t in item.types { if let v = item.data(forType: t) { d[t] = v } }
+                return d
+            }
+        }
         pb.clearContents()
-        pb.setString(text, forType: .string)
-        let v = MacKeys.ansi["v"]!
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: Self.transientType)
+        item.setData(Data(), forType: Self.concealedType)
+        pb.writeObjects([item])
+        clipOwnChange = pb.changeCount
+        let v = layout.code("v", command: true) ?? MacKeys.ansi["v"]!
         let saveFlags = flags
         flags = .maskCommand
         for down in [true, false] {
@@ -271,11 +313,27 @@ final class Injector {
             post(e)
         }
         flags = saveFlags
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            guard let saved else { return }
-            pb.clearContents()
-            pb.setString(saved, forType: .string)
+        clipRestore?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.restoreClipboard() }
+        clipRestore = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: w)
+    }
+
+    private func restoreClipboard() {
+        clipRestore = nil
+        guard let saved = clipSaved else { return }
+        clipSaved = nil
+        let pb = NSPasteboard.general
+        // 自分が書いた後に本人が新しく写していたら、そちらを残す
+        guard pb.changeCount == clipOwnChange else { return }
+        pb.clearContents()
+        let items: [NSPasteboardItem] = saved.compactMap { d in
+            guard !d.isEmpty else { return nil }
+            let it = NSPasteboardItem()
+            for (t, v) in d { it.setData(v, forType: t) }
+            return it
         }
+        if !items.isEmpty { pb.writeObjects(items) }
     }
 
     /// 押したままのボタン・キーを全部離す（線が切れた時）
@@ -284,6 +342,75 @@ final class Injector {
         for k in heldKeys.sorted() { key(k, down: false) }
         pressed = []; heldKeys = []; flags = []
         scrollRemainder = (0, 0)
+    }
+}
+
+/// 今のキー配列での「字 → キーの番号」の表（2026-12-04 点検 3）。0〜127 のキーを UCKeyTranslate で引いて逆の表にする。
+/// 入力の切り替えの知らせで作り直す。日本語（かな）入力などで字が英字にならない配列の時は、ASCII 対応の配列を使う。
+/// ⌘ と一緒の時は、配列の「⌘ を押した時の字」の表を先に見る（Dvorak - QWERTY ⌘ などは ⌘ の時だけ QWERTY になる）
+final class KeyLayoutMap {
+    private var plain: [Character: CGKeyCode] = [:]
+    private var command: [Character: CGKeyCode] = [:]
+    private var dirty = true
+    private var observer: NSObjectProtocol?
+    /// テンキーのキー（同じ字が本体のキーにもあるので、表には入れない）
+    private static let keypad: Set<Int> = [65, 67, 69, 71, 75, 76, 78, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91, 92, 95]
+
+    init() {
+        observer = DistributedNotificationCenter.default().addObserver(forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { [weak self] _ in
+            self?.dirty = true
+        }
+    }
+
+    deinit { if let observer { DistributedNotificationCenter.default().removeObserver(observer) } }
+
+    /// 字のキーの番号（引けなければ nil。主の糸で呼ぶ）
+    func code(_ ch: Character, command useCommand: Bool) -> CGKeyCode? {
+        if dirty { rebuild() }
+        return useCommand ? (command[ch] ?? plain[ch]) : (plain[ch] ?? command[ch])
+    }
+
+    private func rebuild() {
+        dirty = false
+        if let src = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(), let t = Self.tables(src), Self.latin(t.plain) {
+            plain = t.plain; command = t.command; return
+        }
+        if let src = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(), let t = Self.tables(src) {
+            plain = t.plain; command = t.command; return
+        }
+        plain = [:]; command = [:]
+    }
+
+    /// 英字がそろっている配列か（かな・キリル文字などの配列でない）
+    private static func latin(_ m: [Character: CGKeyCode]) -> Bool {
+        "abcdefghijklmnopqrstuvwxyz".filter { m[$0] != nil }.count >= 20
+    }
+
+    private static func tables(_ src: TISInputSource) -> (plain: [Character: CGKeyCode], command: [Character: CGKeyCode])? {
+        guard let raw = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return nil }
+        let kbd = UInt32(LMGetKbdType())
+        return bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { lay in
+            func table(_ mods: UInt32) -> [Character: CGKeyCode] {
+                var m: [Character: CGKeyCode] = [:]
+                // 先に Shift なし、次に Shift あり（同じ字は先に見つけた方）
+                for shift in [UInt32(0), UInt32(shiftKey >> 8) & 0xff] {
+                    for code in 0..<128 where !KeyLayoutMap.keypad.contains(code) {
+                        var dead: UInt32 = 0
+                        var len = 0
+                        var chars = [UniChar](repeating: 0, count: 4)
+                        let st = UCKeyTranslate(lay, UInt16(code), UInt16(kUCKeyActionDown), mods | shift, kbd,
+                                                OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, chars.count, &len, &chars)
+                        guard st == 0, len == 1, (0x20...0x7e).contains(chars[0]), let u = Unicode.Scalar(chars[0]) else { continue }
+                        let ch = Character(u)
+                        if m[ch] == nil { m[ch] = CGKeyCode(code) }
+                    }
+                }
+                return m
+            }
+            return (table(0), table(UInt32(cmdKey >> 8) & 0xff))
+        }
     }
 }
 

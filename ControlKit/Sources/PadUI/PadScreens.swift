@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 import AVFoundation
 import Combine
+import GameController
 import ControlCore
 
 // MARK: - トラックパッド役
@@ -12,6 +13,8 @@ public struct PadRoleView: View {
     @State private var scanning = false
     @State private var scanError: String?
     @State private var registering: MacRegistration?
+    /// 「忘れる」の確かめ（2026-12-04 点検の改善点 1：押すとすぐ消えていた）
+    @State private var confirmForget = false
 
     public init(role: PadRole) { _role = StateObject(wrappedValue: role) }
 
@@ -28,6 +31,18 @@ public struct PadRoleView: View {
         .onAppear {
             if PadLaunch.route == "pad" { role.showcase(); return }
             if role.hasPairing, role.phase == .idle { role.connect() }
+        }
+        // ほかのアプリから戻った時は、線が生きているかすぐ確かめる（2026-12-04 点検の改善点 7）
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in role.cameForward() }
+        .confirmationDialog(PadBrand.isTeam ? tr("この Mac を忘れますか？", "Forget this Mac?") : tr("組を忘れますか？", "Forget this pairing?"),
+                            isPresented: $confirmForget, titleVisibility: .visible) {
+            Button(PadBrand.isTeam ? tr("忘れる", "Forget") : tr("組を忘れる", "Forget pairing"), role: .destructive) { role.forget() }
+        } message: {
+            Text(PadBrand.isTeam
+                 ? tr("この iPhone から鍵を消します。もう一度つなぐには、Mac での登録が要ります（Mac のメニューの「iPhone を登録する」の QR を読み直します）。",
+                      "This removes the key from this iPhone. To connect again, you'll need to register on the Mac again (scan the QR code from \"Register iPhone\" in the Mac's menu).")
+                 : tr("この iPhone から鍵を消します。もう一度つなぐには、\(PadBrand.peerWord)の QR を読み直します。",
+                      "This removes the key from this iPhone. To connect again, scan the \(PadBrand.peerWord)'s QR code again."))
         }
         .sheet(isPresented: $scanning) {
             QRScanSheet { text in
@@ -58,16 +73,23 @@ public struct PadRoleView: View {
         List {
             Section {
                 switch role.phase {
-                case .idle: Text(role.hasPairing ? tr("前に組にした\(PadBrand.peerWord)へつなげます", "Connect to the \(PadBrand.peerWord) you paired with before") : tr("まだ\(PadBrand.peerWord)と組になっていません", "Not paired with a \(PadBrand.peerWord) yet")).foregroundStyle(.secondary)
+                case .idle:
+                    // Team の時は Team の言葉（2026-12-04 点検の改善点 10）
+                    Text(PadBrand.isTeam
+                         ? (role.hasPairing ? tr("前につないだ Mac へつなげます", "Connect to the Mac you used before") : tr("まだ Mac を登録していません", "No Mac registered yet"))
+                         : (role.hasPairing ? tr("前に組にした\(PadBrand.peerWord)へつなげます", "Connect to the \(PadBrand.peerWord) you paired with before") : tr("まだ\(PadBrand.peerWord)と組になっていません", "Not paired with a \(PadBrand.peerWord) yet"))).foregroundStyle(.secondary)
                 case .connecting:
                     HStack { ProgressView(); Text(tr("\(role.peerName) へ Bluetooth でつないでいます…", "Connecting to \(role.peerName) over Bluetooth…")) }
                     if role.searchAttempt > 0 {
                         // 初めの 45 秒は自動で探し直す（2026-12-02 点検の改善点 4）
-                        Text(tr("まだ見つかりません。探し続けています（\(role.searchAttempt + 1) 回目）。Mac の電源が入っていて、\(PadBrand.appName) が動いているか確かめてください。",
-                                "Not found yet. Still searching (attempt \(role.searchAttempt + 1)). Check that the Mac is on and \(PadBrand.appName) is running."))
+                        Text(tr("まだ見つかりません。探し続けています（\(role.searchAttempt + 1) 回目）。", "Not found yet. Still searching (attempt \(role.searchAttempt + 1)). ")
+                             + (PadBrand.notFoundHint?() ?? tr("Mac の電源が入っていて、\(PadBrand.appName) が動いているか確かめてください。", "Check that the Mac is on and \(PadBrand.appName) is running.")))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                case .failed(let m): Text(m).foregroundStyle(.red)
+                case .failed(let m):
+                    Text(m).foregroundStyle(.red)
+                    // iPhone の Bluetooth の許可が無い時は、設定を開くボタン（2026-12-04 点検の改善点 2）
+                    if role.bleIssue == .unauthorized { OpenSettingsButton() }
                 case .connected, .reconnecting: EmptyView()
                 }
             }
@@ -79,11 +101,11 @@ public struct PadRoleView: View {
                 Button { scanning = true } label: { Label(tr("\(PadBrand.peerWord)の QR を読む", "Scan \(PadBrand.peerWord) QR code"), systemImage: "qrcode.viewfinder") }
                     .accessibilityIdentifier("pad-scan")
                 if role.hasPairing {
-                    Button(role: .destructive) { role.forget() } label: { Label(tr("組を忘れる", "Forget pairing"), systemImage: "trash") }
+                    Button(role: .destructive) { confirmForget = true } label: { Label(PadBrand.isTeam ? tr("この Mac を忘れる", "Forget this Mac") : tr("組を忘れる", "Forget pairing"), systemImage: "trash") }
                 }
             }
         }
-        .navigationTitle(tr("トラックパッド役", "Trackpad"))
+        .navigationTitle(PadBrand.isTeam ? (role.peerName.isEmpty ? PadBrand.appName : role.peerName) : tr("トラックパッド役", "Trackpad"))
     }
 }
 
@@ -91,6 +113,8 @@ public struct PadRoleView: View {
 struct PadSurfaceScreen: View {
     @ObservedObject var role: PadRole
     @State private var sticky: Set<UInt32> = []
+    /// 画面の明るさを保つかを見直す時計（2026-12-04 点検の改善点 5）
+    private let awakeTimer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -98,13 +122,14 @@ struct PadSurfaceScreen: View {
                 if case .reconnecting(let why) = role.phase {
                     // 切れた間も面は出したまま（指は届かない）。向こうへ自分でつなぎ直す
                     Circle().fill(.orange).frame(width: 8, height: 8)
-                    Text(why).font(.footnote).foregroundStyle(.orange).lineLimit(2)
+                    Text(why).font(.footnote).foregroundStyle(.orange).lineLimit(3)
                 } else {
                     Circle().fill(.green).frame(width: 8, height: 8)
                     Image(systemName: role.linkKind == "ble" ? "dot.radiowaves.left.and.right" : "wifi")
                         .font(.caption2).foregroundStyle(.secondary)
                         .accessibilityLabel(role.linkKind == "ble" ? tr("Bluetooth でつながっています", "Connected over Bluetooth") : tr("Wi-Fi でつながっています", "Connected over Wi-Fi"))
-                    Text(role.remote.map { "\(role.peerName)・\($0.status == "open" ? tr("画面が出ています", "Screen is showing") : tr("画面：\($0.status)", "Screen: \($0.status)"))" } ?? role.peerName)
+                    // Team は Mac の名前だけ（「画面が出ています」は Control の画面役の言葉。2026-12-04 点検の改善点 10）
+                    Text(PadBrand.isTeam ? role.peerName : (role.remote.map { "\(role.peerName)・\($0.status == "open" ? tr("画面が出ています", "Screen is showing") : tr("画面：\($0.status)", "Screen: \($0.status)"))" } ?? role.peerName))
                         .font(.footnote).foregroundStyle(.secondary)
                     if role.peerCaps.contains(PeerCaps.timed) {
                         // Mac の受け手が時刻どおりに均して流している（効いているかを本人が見て分かるように）
@@ -129,10 +154,32 @@ struct PadSurfaceScreen: View {
                 .padding(.horizontal, 8)
             PadKeyBar(role: role, sticky: $sticky)
         }
+        // 面をさわっている間は、端から横に滑らせても前の画面へ戻らない（12/03 本人「これを team の方にも入れて」・PairScreen と同じ）
+        .background(NoSwipeBack())
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .onAppear { UIApplication.shared.isIdleTimerDisabled = true }
         .onDisappear { UIApplication.shared.isIdleTimerDisabled = false }
+        // 電池（2026-12-04 点検の改善点 5）：つながっていて数分さわらない時と、つなぎ直しが 1 分続いた時は、画面が消えるのを許す
+        .onReceive(awakeTimer) { _ in
+            let now = Date()
+            let awake: Bool
+            switch role.phase {
+            case .connected: awake = now.timeIntervalSince(role.lastActivity) < 300
+            case .reconnecting: awake = now.timeIntervalSince(role.reconnectingSince ?? now) < 60
+            default: awake = false
+            }
+            if UIApplication.shared.isIdleTimerDisabled != awake { UIApplication.shared.isIdleTimerDisabled = awake }
+        }
+        // 押したままの ⌘⌥⌃⇧ の印：切れた時・番がほかの人へ移った時は消す（Mac は線が切れた・番が移った時に全部離している。改善点 6）
+        .onChange(of: role.phase) { _, p in if p != .connected, !sticky.isEmpty { sticky = [] } }
+        .onChange(of: role.floor) { _, f in if case .other = f, !sticky.isEmpty { sticky = [] } }
+        // ほかのアプリへ移る時は、押したままのキーを Mac で離す（改善点 7）
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            guard !sticky.isEmpty else { return }
+            role.send(sticky.sorted().reversed().map { .key(keysym: $0, down: false) })
+            sticky = []
+        }
     }
 
     private func combo(_ t: String, _ k: [UInt32]) -> some View {
@@ -178,112 +225,62 @@ extension Color {
 struct PadKeyBar: View {
     @ObservedObject var role: PadRole
     @Binding var sticky: Set<UInt32>
+    @StateObject private var keys = DirectKeyController()
+    /// 「もっと」のキーの行（⌦・Home・End・PageUp/Down・F1〜F12。2026-12-04 点検・前回の 11）
+    @AppStorage("keyBarMore") private var more = false
+    static let moreKeys: [KeyCap] = [.forwardDelete, .home, .end, .pageUp, .pageDown] + KeyCap.functionKeys
 
     var body: some View {
+        FoldableKeyBar(controller: keys) { fold in
         VStack(spacing: 6) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    mod("⌘", KeyMap.XK.Super_L); mod("⌥", KeyMap.XK.Alt_L); mod("⌃", KeyMap.XK.Control_L); mod("⇧", KeyMap.XK.Shift_L)
-                    key("esc", KeyMap.XK.Escape); key("tab", KeyMap.XK.Tab)
-                    key("←", KeyMap.XK.Left); key("↑", KeyMap.XK.Up); key("↓", KeyMap.XK.Down); key("→", KeyMap.XK.Right)
-                }
+            // 横に滑らせる帯はやめ、幅に収める（12/03 本人「横スライドメニューの使い勝手が悪い・勝手に左に戻る」）。
+            // キーの幅は帯の幅から決め、必ず収める（12/03 本人「スライドできない。ちゃんと作り込んで」・PadUI/KeyCaps.swift）
+            if more {
+                KeyCapStrip(Self.moreKeys, sticky: sticky,
+                            onKey: { k in role.send([.key(keysym: k, down: true), .key(keysym: k, down: false)]); releaseSticky() },
+                            onMod: { k in toggleMod(k) })
                 .padding(.horizontal, 8)
+                .accessibilityIdentifier("pad-more-keys")
             }
-            // Mac に鍵がかかっている間は、打った字を iPhone の欄でも隠す（パスワードを打つため。2026-12-02 点検の改善点 2）
-            ComposeField(secure: MacReadiness(role.macStatus).locked == true,
-                         onCompose: { role.send([.composing($0)]) },
-                         onCommit: { role.send([.text($0)]); releaseSticky() },
-                         onKey: { k in role.send([.key(keysym: k, down: true), .key(keysym: k, down: false)]); releaseSticky() })
-                .frame(height: 36)
-                .padding(.horizontal, 8)
+            KeyCapStrip([.esc, .tab, .cmd, .opt, .ctrl, .shift, .left, .up, .down, .right, .backspace, .enter], sticky: sticky,
+                        onKey: { k in role.send([.key(keysym: k, down: true), .key(keysym: k, down: false)]); releaseSticky() },
+                        onMod: { k in toggleMod(k) })
+            .padding(.horizontal, 8)
+            HStack(spacing: 8) {
+                // かな／英数は、iPhone に日本語のキーボードが入っている時だけ（英語の端末で出さない。2026-12-04 点検の改善点 12）
+                if DirectKeyController.hasJapaneseKeyboard { InputModeToggle(controller: keys) }
+                // Mac に鍵がかかっている間は、打った字を iPhone の欄でも隠す（パスワードを打つため。2026-12-02 点検の改善点 2）
+                // 打った字は欄に溜めず、その場で送る（12/03 本人「即時反映に」「デリートキーも」）
+                DirectKeyField(secure: MacReadiness(role.macStatus).locked == true, controller: keys,
+                               onText: { role.send([.text($0)]); releaseSticky() },
+                               onKey: { k in role.send([.key(keysym: k, down: true), .key(keysym: k, down: false)]); releaseSticky() },
+                               onCompose: { role.send([.composing($0)]) },
+                               // つないだキーボードの矢印・Esc・Tab・⌘ の組み合わせは、欄が開いていても Mac へ（改善点 8）
+                               onKeyEvent: { k, down in role.send([.key(keysym: k, down: down)]) })
+                Button { more.toggle() } label: { Image(systemName: more ? "chevron.down" : "ellipsis").frame(minWidth: 26) }
+                    .buttonStyle(.bordered)
+                    .fixedSize()
+                    .accessibilityLabel(more ? tr("ほかのキーをしまう", "Hide more keys") : tr("ほかのキー（⌦・Home・End・F キー）", "More keys (Delete, Home, End, F keys)"))
+                    .accessibilityIdentifier("keys-more")
+                // しまう時は、押したままの修飾キーも Mac で離してから印を消す（改善点 6）
+                FoldButton(action: { releaseSticky(); fold() })
+            }
+            .frame(height: 36)
+            .padding(.horizontal, 8)
         }
         .padding(.vertical, 6)
+        }
         .background(.ultraThinMaterial)
     }
 
-    private func key(_ l: String, _ k: UInt32) -> some View {
-        Button { role.send([.key(keysym: k, down: true), .key(keysym: k, down: false)]); releaseSticky() } label: { Text(l).frame(minWidth: 30) }
-            .buttonStyle(.bordered)
-    }
-
-    private func mod(_ l: String, _ k: UInt32) -> some View {
-        let on = sticky.contains(k)
-        return Button {
-            if on { sticky.remove(k); role.send([.key(keysym: k, down: false)]) } else { sticky.insert(k); role.send([.key(keysym: k, down: true)]) }
-        } label: { Text(l).frame(minWidth: 30) }
-        .buttonStyle(.bordered).tint(on ? .accentColor : .primary)
+    private func toggleMod(_ k: UInt32) {
+        if sticky.contains(k) { sticky.remove(k); role.send([.key(keysym: k, down: false)]) } else { sticky.insert(k); role.send([.key(keysym: k, down: true)]) }
     }
 
     private func releaseSticky() {
         guard !sticky.isEmpty else { return }
         role.send(sticky.sorted().reversed().map { .key(keysym: $0, down: false) })
         sticky = []
-    }
-}
-
-/// 文字の欄（変換の途中は composing で画面役に見せ、確定したら text で送って欄を空にする）
-struct ComposeField: UIViewRepresentable {
-    var secure = false
-    let onCompose: (String) -> Void
-    let onCommit: (String) -> Void
-    let onKey: (UInt32) -> Void
-
-    func makeUIView(context: Context) -> ComposeTextField {
-        let f = ComposeTextField()
-        f.borderStyle = .roundedRect
-        f.placeholder = tr("ここで打つと相手に届きます", "Type here to send it to the other device")
-        f.autocorrectionType = .no
-        f.autocapitalizationType = .none
-        f.spellCheckingType = .no
-        f.smartQuotesType = .no
-        f.smartDashesType = .no
-        f.returnKeyType = .default
-        f.accessibilityIdentifier = "pad-text"
-        f.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
-        f.delegate = context.coordinator
-        f.onEmptyBackspace = { onKey(KeyMap.XK.BackSpace) }
-        return f
-    }
-
-    func updateUIView(_ f: ComposeTextField, context: Context) {
-        context.coordinator.parent = self
-        f.onEmptyBackspace = { onKey(KeyMap.XK.BackSpace) }
-        if f.isSecureTextEntry != secure {
-            f.isSecureTextEntry = secure
-            f.placeholder = secure ? tr("Mac のパスワードをここで打ちます（隠して送ります）", "Type the Mac's password here (hidden)") : tr("ここで打つと相手に届きます", "Type here to send it to the other device")
-        }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    final class Coordinator: NSObject, UITextFieldDelegate {
-        var parent: ComposeField
-        init(_ p: ComposeField) { parent = p }
-
-        @objc func changed(_ f: UITextField) {
-            let all = f.text ?? ""
-            if let r = f.markedTextRange {
-                parent.onCompose(f.text(in: r) ?? "")
-                return
-            }
-            parent.onCompose("")
-            guard !all.isEmpty else { return }
-            parent.onCommit(all)
-            f.text = ""
-        }
-
-        func textFieldShouldReturn(_ f: UITextField) -> Bool {
-            if f.markedTextRange == nil { parent.onKey(KeyMap.XK.Return) }
-            return false
-        }
-    }
-}
-
-final class ComposeTextField: UITextField {
-    var onEmptyBackspace: (() -> Void)?
-    override func deleteBackward() {
-        if (text ?? "").isEmpty && markedTextRange == nil { onEmptyBackspace?() }
-        super.deleteBackward()
     }
 }
 
@@ -312,6 +309,10 @@ final class PadSurfaceView: UIView {
     private lazy var haptics = PadHaptics(view: self)
     private var profile = TrackpadProfile()
     private var lastTouching: TimeInterval = -10
+    /// 最後に指が触れていた時刻（画面の合図と揺れの測りを止めてよいかを決める。2026-12-04 点検の改善点 5）
+    private var lastActive: TimeInterval = 0
+    /// 指を離してから、画面の合図を続ける長さ（1 回のクリックの待ち・慣性・3 本指の続きが済むまで）
+    static let linkLinger: TimeInterval = 4
 
     /// 送る（触った記録にも残す）
     private func send(_ t: TimeInterval, _ out: [PeerMessage]) {
@@ -336,6 +337,10 @@ final class PadSurfaceView: UIView {
         TouchRecorder.shared.event(CACurrentMediaTime(), "open", "pad")
         // 一気に押し込んだ時の本体の揺れ → 押し込み・力を抜く
         jolts.touching = { [weak self] in self?.tracker.isTouching ?? false }
+        // ほかのアプリへ移る時は、押したままのボタン・キーを Mac で離す（2026-12-04 点検の改善点 7）
+        NotificationCenter.default.addObserver(self, selector: #selector(resignActive), name: UIApplication.willResignActiveNotification, object: nil)
+        // 文字の欄を閉じた時は、つないだキーボードを受ける役を指の面へ戻す（改善点 8）
+        NotificationCenter.default.addObserver(self, selector: #selector(textEnded(_:)), name: UITextField.textDidEndEditingNotification, object: nil)
         jolts.onJolt = { [weak self] g, t in
             guard let self else { return }
             // 揺れは触っている間と、離して 0.5 秒まで全部残す（押し込みの強さを合わせるため）
@@ -386,7 +391,9 @@ final class PadSurfaceView: UIView {
             l.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)   // 慣性のスクロール・押し込みの見直しをなめらかに
             l.add(to: .main, forMode: .common)
             link = l
+            // 開いた時だけ少し測る（指の決まりが「揺れを測れる端末」と知るため）。あとは触っている間だけ（改善点 5）
             jolts.start()
+            lastActive = CACurrentMediaTime()
             DispatchQueue.main.async { _ = self.becomeFirstResponder() }
         } else if window == nil {
             link?.invalidate(); link = nil
@@ -396,14 +403,50 @@ final class PadSurfaceView: UIView {
         }
     }
 
-    @objc private func tick() {
-        var out: [PeerMessage] = []
-        if let t = tracker.refresh(in: self) { out += engine.update(touches: t, time: CACurrentMediaTime()) }
-        out += engine.tick(time: CACurrentMediaTime())
-        if !out.isEmpty { diagButtons("pad", out); send(CACurrentMediaTime(), out) }
+    /// 触り始めた：画面の合図と揺れの測りを動かす（2026-12-04 点検の改善点 5：前は面を開いている間ずっと 60 回/秒と 100 回/秒で動いていた）
+    private func wake() {
+        lastActive = CACurrentMediaTime()
+        if link?.isPaused == true { link?.isPaused = false }
+        // 揺れは押し込みでクリックが入の時か、触った記録を取っている時だけ使う
+        if engine.settings.pressClick || TouchRecorder.shared.enabled { jolts.start() }
+        // つないだキーボードがある時は、指の面に触れたらキーを受ける役を面へ戻す（画面のキーボードは閉じない。改善点 8）
+        if !isFirstResponder, GCKeyboard.coalesced != nil { _ = becomeFirstResponder() }
     }
 
-    override func touchesBegan(_ t: Set<UITouch>, with e: UIEvent?) { feed(e) }
+    @objc private func tick() {
+        let now = CACurrentMediaTime()
+        var out: [PeerMessage] = []
+        if let t = tracker.refresh(in: self) { out += engine.update(touches: t, time: now) }
+        out += engine.tick(time: now)
+        if !out.isEmpty { diagButtons("pad", out); send(now, out) }
+        // 触っている間と、慣性などで送る物がある間は動かし続ける
+        if tracker.isTouching || !out.isEmpty { lastActive = now }
+        else if now - lastActive > Self.linkLinger {
+            // さわっていない間は止める（次に触った時に wake で動かす）
+            link?.isPaused = true
+            jolts.stop()
+        }
+    }
+
+    @objc private func resignActive() {
+        tracker.reset()
+        send(CACurrentMediaTime(), engine.cancel())
+        let keys = held.values
+        held = [:]
+        if !keys.isEmpty { send(CACurrentMediaTime(), keys.map { .key(keysym: $0, down: false) }) }
+    }
+
+    @objc private func textEnded(_ n: Notification) {
+        guard window != nil else { return }
+        let f = n.object as? UITextField
+        DispatchQueue.main.async { [weak self] in
+            // かな／英数の切り替えでは、閉じてすぐ開き直す＝その時は取り返さない
+            guard let self, self.window != nil, f?.isFirstResponder != true, !self.isFirstResponder else { return }
+            _ = self.becomeFirstResponder()
+        }
+    }
+
+    override func touchesBegan(_ t: Set<UITouch>, with e: UIEvent?) { wake(); feed(e) }
     override func touchesMoved(_ t: Set<UITouch>, with e: UIEvent?) { feed(e) }
     override func touchesEnded(_ t: Set<UITouch>, with e: UIEvent?) { feed(e) }
     override func touchesCancelled(_ t: Set<UITouch>, with e: UIEvent?) {
@@ -457,6 +500,17 @@ final class PadSurfaceView: UIView {
     }
 }
 
+/// このアプリの設定を開く（Bluetooth・カメラの許可を直す。2026-12-04 点検の改善点 2・12）
+struct OpenSettingsButton: View {
+    var body: some View {
+        Button {
+            if let u = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(u) }
+        } label: { Label(tr("設定を開く", "Open Settings"), systemImage: "gearshape") }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("open-settings")
+    }
+}
+
 // MARK: - QR の読み取り（カメラ。写した絵は残さない）
 
 public struct QRScanSheet: View {
@@ -473,12 +527,16 @@ public struct QRScanSheet: View {
                 switch allowed {
                 case .some(true): QRScannerView(onFound: onFound).ignoresSafeArea()
                 case .some(false):
-                    ContentUnavailableView(tr("カメラが使えません", "Camera unavailable"), systemImage: "camera",
-                                           description: Text(tr("設定 → \(PadBrand.appName) → カメラ を入れてください。", "Turn on Camera in Settings → \(PadBrand.appName).")))
+                    // 設定を開くボタンも出す（2026-12-04 点検の改善点 12）
+                    ContentUnavailableView {
+                        Label(tr("カメラが使えません", "Camera unavailable"), systemImage: "camera")
+                    } description: {
+                        Text(tr("設定 → \(PadBrand.appName) → カメラ を入れてください。", "Turn on Camera in Settings → \(PadBrand.appName)."))
+                    } actions: { OpenSettingsButton() }
                 case .none: ProgressView(tr("カメラの許可を待っています", "Waiting for camera permission"))
                 }
             }
-            .navigationTitle(tr("画面役の QR を写す", "Scan the QR code"))
+            .navigationTitle(PadBrand.isTeam ? tr("Mac の QR を読む", "Scan the QR code") : tr("画面役の QR を写す", "Scan the QR code"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button(tr("やめる", "Cancel")) { dismiss() } } }
         }

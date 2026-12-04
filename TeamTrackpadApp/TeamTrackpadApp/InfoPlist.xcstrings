@@ -52,23 +52,6 @@
           }
         }
       }
-    },
-    "NSLocalNetworkUsageDescription": {
-      "extractionState": "manual",
-      "localizations": {
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bluetooth が使えない時に、同じ Wi-Fi の Mac を見つけてつなぐために使います"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Used to find and connect to your Mac on the same Wi-Fi when Bluetooth isn't available."
-          }
-        }
-      }
     }
   }
 }

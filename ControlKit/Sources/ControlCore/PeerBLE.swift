@@ -119,8 +119,14 @@ public final class BLEListener: NSObject, CBPeripheralManagerDelegate, @unchecke
         PeerBLE.log?("ble screen state=\(p.state.rawValue)")
         switch p.state {
         case .poweredOn: setUp()
+        #if os(macOS)
+        // Mac の受け手（Control・Team Trackpad）は、iPhone の指を Bluetooth でだけ受ける（Wi-Fi では待たない）ので、入れてもらう文にする（2026-12-04 点検 6）
+        case .poweredOff: onState?(tr("Bluetooth が切です。Bluetooth を入にしてください（システム設定 › Bluetooth）", "Bluetooth is off. Turn on Bluetooth (System Settings › Bluetooth)"))
+        case .unauthorized: onState?(tr("Bluetooth の許可がありません。入にしてください（システム設定 › プライバシーとセキュリティ › Bluetooth）", "Bluetooth permission is missing. Turn it on (System Settings › Privacy & Security › Bluetooth)"))
+        #else
         case .poweredOff: onState?(tr("Bluetooth が切です（Wi-Fi で待ちます）", "Bluetooth is off (waiting on Wi-Fi)"))
         case .unauthorized: onState?(tr("Bluetooth の許可がありません（設定 → このアプリ → Bluetooth。Wi-Fi で待ちます）", "Bluetooth permission is missing (Settings → this app → Bluetooth). Waiting on Wi-Fi"))
+        #endif
         case .unsupported: onState?(tr("この端末は Bluetooth LE を使えません", "This device can't use Bluetooth LE"))
         default: break
         }
@@ -278,29 +284,150 @@ final class BLEPeripheralLink: PeerTransport, @unchecked Sendable {
 
 // MARK: - トラックパッド役（中心）
 
-/// トラックパッド役から画面役への Bluetooth の線 1 本。印（サービスの UUID）を探してつなぎ、知らせを受け始めたら ready
-public final class BLEDialLink: NSObject, PeerTransport, CBCentralManagerDelegate, CBPeripheralDelegate, @unchecked Sendable {
+/// iPhone の Bluetooth が使えない理由（2026-12-04 点検の改善点 2：切・許可なしが画面で分からなかった）
+public enum BLEUnavailable: String, Sendable { case off, unauthorized, unsupported }
+
+/// Bluetooth の中心（CBCentralManager）は 1 つだけ作って使い回す（2026-12-04 点検の改善点 2・4：試すたびに作っていたので、
+/// Bluetooth が切の時はシステムの知らせが何度も出て、つながらなかった試しの部品も残っていた）。
+/// 線（BLEDialLink）ごとの知らせは、ここが周辺機の印で振り分ける。中の物は全部 queue の上で触る
+final class BLECentralHub: NSObject, CBCentralManagerDelegate, @unchecked Sendable {
+    static let shared = BLECentralHub()
+    let queue = DispatchQueue(label: "peer.ble.central")
+    private struct Weak { weak var link: BLEDialLink? }
+    private var cm: CBCentralManager?
+    private var links: [ObjectIdentifier: Weak] = [:]
+    /// 周辺機（Mac）ごとの、いま使っている線（同じ周辺機を 2 本の線が取り合わない）
+    private var owner: [UUID: Weak] = [:]
+    /// 切ったが、切れた知らせがまだ来ていない周辺機（来るまでほかの線に渡さない）
+    private var releasing: Set<UUID> = []
+    /// 状態（許可の答え）が分かるのを待っている人
+    private var waiters: [() -> Void] = []
+    private var scanning: Set<CBUUID> = []
+
+    private var live: [BLEDialLink] { links.values.compactMap(\.link) }
+
+    func attach(_ l: BLEDialLink) {
+        links = links.filter { $0.value.link != nil }
+        links[ObjectIdentifier(l)] = Weak(link: l)
+        if let cm { l.centralState(cm.state) }
+        // システムの「Bluetooth を入に」の知らせは出さない（アプリの画面で理由と直し方を出す）
+        else { cm = CBCentralManager(delegate: self, queue: queue, options: [CBCentralManagerOptionShowPowerAlertKey: false]) }
+    }
+
+    func detach(_ l: BLEDialLink) {
+        links[ObjectIdentifier(l)] = nil
+        rescan()
+    }
+
+    /// 状態が分かったら呼ぶ（初めての許可の画面に答えている間は、つなぐ時間を数えない）
+    func whenKnown(_ f: @escaping () -> Void) {
+        if let s = cm?.state, s != .unknown, s != .resetting { f() } else { waiters.append(f) }
+    }
+
+    /// 探している線の印をまとめて探す（変わった時だけ探し直す）
+    func rescan() {
+        guard let cm, cm.state == .poweredOn else { scanning = []; return }
+        let want = Set(live.filter(\.wantsScan).map(\.service))
+        guard want != scanning else { return }
+        if cm.isScanning { cm.stopScan() }
+        scanning = want
+        if !want.isEmpty { cm.scanForPeripherals(withServices: Array(want), options: nil) }
+    }
+
+    /// 探しを始め直す（前の探しで知らせ済みの周辺機も、新しい線にもう一度知らせてもらう）
+    func restartScan() { scanning = []; rescan() }
+
+    func connect(_ p: CBPeripheral, for l: BLEDialLink) {
+        owner[p.identifier] = Weak(link: l)
+        cm?.connect(p, options: nil)
+        rescan()
+    }
+
+    /// 線が終わった時の周辺機の後始末（つないでいたら切る）
+    func release(_ p: CBPeripheral, from l: BLEDialLink?) {
+        if let cur = owner[p.identifier]?.link, cur !== l { return }   // もう別の線の物
+        owner[p.identifier] = nil
+        guard let cm, p.state == .connected || p.state == .connecting else { return }
+        let id = p.identifier
+        releasing.insert(id)
+        cm.cancelPeripheralConnection(p)
+        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, self.releasing.remove(id) != nil else { return }
+            self.restartScan()
+        }
+    }
+
+    func centralManagerDidUpdateState(_ c: CBCentralManager) {
+        PeerBLE.log?("ble pad state=\(c.state.rawValue)")
+        if c.state != .unknown, c.state != .resetting { let w = waiters; waiters = []; w.forEach { $0() } }
+        if c.state != .poweredOn { scanning = []; releasing = [] }
+        for l in live { l.centralState(c.state) }
+        rescan()
+    }
+
+    func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData ad: [String: Any], rssi: NSNumber) {
+        guard owner[p.identifier]?.link == nil, !releasing.contains(p.identifier) else { return }
+        let adv = Set((ad[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []) + (ad[CBAdvertisementDataOverflowServiceUUIDsKey] as? [CBUUID] ?? []))
+        let waiting = live.filter(\.wantsScan)
+        let pick = waiting.first { adv.contains($0.service) } ?? (adv.isEmpty && Set(waiting.map(\.service)).count == 1 ? waiting.first : nil)
+        guard let l = pick else { return }
+        PeerBLE.log?("ble pad found rssi=\(rssi)")
+        l.found(p)
+    }
+
+    func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+        owner[p.identifier]?.link?.didConnect(p)
+    }
+
+    func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        owner.removeValue(forKey: p.identifier)?.link?.didFailToConnect(error)
+        rescan()
+    }
+
+    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        if releasing.remove(p.identifier) != nil { restartScan(); return }
+        owner.removeValue(forKey: p.identifier)?.link?.didDisconnect(error)
+        rescan()
+    }
+}
+
+/// トラックパッド役から画面役への Bluetooth の線 1 本。印（サービスの UUID）を探してつなぎ、知らせを受け始めたら ready。
+/// 中心は BLECentralHub の 1 つを分け合う（2026-12-04）
+public final class BLEDialLink: NSObject, PeerTransport, CBPeripheralDelegate, @unchecked Sendable {
     public var stateHandler: ((PeerTransportState) -> Void)?
     public var dataHandler: ((Data) -> Void)?
     public let kind = "ble"
 
-    private let service: CBUUID
-    private var queue: DispatchQueue?
-    private var cm: CBCentralManager?
+    let service: CBUUID
+    private let hub = BLECentralHub.shared
     private var peripheral: CBPeripheral?
     private var toScreen: CBCharacteristic?
     private var pending: [Data] = []
+    private var started = false
     private var ready = false
     private var done = false
+    /// Bluetooth が使えなくて終わった時に、理由を知らせる（hub の queue の上）
+    var onUnavailable: ((BLEUnavailable) -> Void)?
 
     public init(psk: Data, service: CBUUID? = nil) {
         self.service = service ?? PeerBLE.serviceUUID(psk: psk)
         super.init()
     }
 
-    public func start(queue: DispatchQueue) {
-        self.queue = queue
-        queue.async { self.cm = CBCentralManager(delegate: self, queue: queue, options: nil) }
+    deinit {
+        // 後始末をせずに捨てられた時も、つないだままにしない（別の線の物になっていれば触らない）
+        if let p = peripheral { let hub = self.hub; hub.queue.async { hub.release(p, from: nil) } }
+    }
+
+    /// 探している途中か（hub が探す印を決める）
+    var wantsScan: Bool { started && !done && peripheral == nil }
+
+    public func start(queue _: DispatchQueue) {
+        hub.queue.async {
+            guard !self.done else { return }
+            self.started = true
+            self.hub.attach(self)
+        }
     }
 
     private func fail(_ why: String) {
@@ -312,53 +439,57 @@ public final class BLEDialLink: NSObject, PeerTransport, CBCentralManagerDelegat
     }
 
     private func tearDown() {
-        if let cm {
-            if cm.isScanning { cm.stopScan() }
-            if let p = peripheral { cm.cancelPeripheralConnection(p) }
-        }
+        if let p = peripheral { hub.release(p, from: self) }
         peripheral = nil; toScreen = nil; pending = []
+        hub.detach(self)
     }
 
-    public func centralManagerDidUpdateState(_ c: CBCentralManager) {
-        PeerBLE.log?("ble pad state=\(c.state.rawValue)")
-        switch c.state {
-        case .poweredOn:
-            guard !done, peripheral == nil else { return }
-            c.scanForPeripherals(withServices: [service], options: nil)
-        case .poweredOff: fail(tr("Bluetooth が切です", "Bluetooth is off"))
-        case .unauthorized: fail(tr("Bluetooth の許可がありません", "Bluetooth permission is missing"))
-        case .unsupported: fail(tr("Bluetooth LE を使えません", "Bluetooth LE isn't available"))
+    private func unavailable(_ r: BLEUnavailable, _ why: String) {
+        guard !done else { return }
+        onUnavailable?(r)
+        fail(why)
+    }
+
+    // ---- hub から（hub の queue の上）
+    func centralState(_ s: CBManagerState) {
+        guard !done else { return }
+        switch s {
+        case .poweredOn: if peripheral == nil { hub.restartScan() }
+        case .poweredOff: unavailable(.off, tr("Bluetooth が切です", "Bluetooth is off"))
+        case .unauthorized: unavailable(.unauthorized, tr("Bluetooth の許可がありません", "Bluetooth permission is missing"))
+        case .unsupported: unavailable(.unsupported, tr("Bluetooth LE を使えません", "Bluetooth LE isn't available"))
         default: break
         }
     }
 
-    public func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
+    func found(_ p: CBPeripheral) {
         guard !done, peripheral == nil else { return }
-        PeerBLE.log?("ble pad found rssi=\(rssi)")
-        c.stopScan()
         peripheral = p
         p.delegate = self
-        c.connect(p, options: nil)
+        hub.connect(p, for: self)
     }
 
-    public func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+    func didConnect(_ p: CBPeripheral) {
         guard !done else { return }
         PeerBLE.log?("ble pad connected")
         p.discoverServices([service])
     }
 
-    public func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+    func didFailToConnect(_ error: Error?) {
+        peripheral = nil   // hub はもう手放している
         fail(tr("Bluetooth でつなげません（\(error?.localizedDescription ?? "?")）", "Can't connect over Bluetooth (\(error?.localizedDescription ?? "?"))"))
     }
 
-    public func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+    func didDisconnect(_ error: Error?) {
         guard !done else { return }
         PeerBLE.log?("ble pad disconnected \(error?.localizedDescription ?? "")")
         done = true
+        peripheral = nil; toScreen = nil; pending = []
         stateHandler?(.closed)
-        peripheral = nil
+        hub.detach(self)
     }
 
+    // ---- 周辺機の知らせ（hub の queue の上）
     public func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard !done else { return }
         guard let s = p.services?.first(where: { $0.uuid == service }) else { fail(tr("画面役の Bluetooth の口がありません", "The other device has no Bluetooth service")); return }
@@ -391,10 +522,9 @@ public final class BLEDialLink: NSObject, PeerTransport, CBCentralManagerDelegat
 
     public func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) { flush() }
 
-    /// PeerConnection の待ち行列（＝この中心の待ち行列）から呼ばれる
+    /// PeerConnection の待ち行列から呼ばれる（中の物は hub の queue で触る）
     public func send(_ d: Data) {
-        guard let queue else { return }
-        queue.async {
+        hub.queue.async {
             guard !self.done, let p = self.peripheral else { return }
             self.pending += PeerBLE.chunks(d, max: p.maximumWriteValueLength(for: .withoutResponse))
             self.flush()
@@ -410,8 +540,7 @@ public final class BLEDialLink: NSObject, PeerTransport, CBCentralManagerDelegat
     }
 
     public func cancel() {
-        guard let queue else { done = true; return }
-        queue.async {
+        hub.queue.async {
             guard !self.done else { return }
             self.done = true
             self.tearDown()
@@ -419,16 +548,48 @@ public final class BLEDialLink: NSObject, PeerTransport, CBCentralManagerDelegat
     }
 }
 
+/// Bluetooth でつないだ結果（2026-12-04 点検の改善点 2・10・3：つながらなかった理由を画面まで返す）
+public enum BLEDialResult: Sendable {
+    case connected(PeerConnection)
+    /// iPhone の Bluetooth が使えない（切・許可なし・この端末では使えない）
+    case unavailable(BLEUnavailable)
+    /// 相手の印が見つからない・時間切れ
+    case notFound
+    /// 相手は最初の段に答えたが、鍵が合わなかった（Mac で取り消された・みんなで使うが終わった・一回きりの鍵が切れた）
+    case rejected
+
+    public var connection: PeerConnection? { if case .connected(let c) = self { return c }; return nil }
+}
+
 extension PeerDial {
     /// Bluetooth でつなぐ（合言葉が合って ready になったら返す。Bluetooth が切・許可なし・時間切れは nil）
     public static func connectBLE(psk: Data, label: String, service: CBUUID? = nil, timeout: TimeInterval = 3) async -> PeerConnection? {
+        await dialBLE(psk: psk, label: label, service: service, timeout: timeout).connection
+    }
+
+    /// Bluetooth でつなぎ、つながらなければ理由も返す。時間は Bluetooth の状態が分かってから数える
+    /// （初めての許可の画面に答えている間は数えない。2026-12-04 点検の改善点 12）
+    public static func dialBLE(psk: Data, label: String, service: CBUUID? = nil, timeout: TimeInterval = 3) async -> BLEDialResult {
         let race = DialRace(count: 1)
+        let hub = BLECentralHub.shared
         return await withCheckedContinuation { cont in
-            race.onDecide = { cont.resume(returning: $0) }
-            let pc = PeerConnection(transport: BLEDialLink(psk: psk, service: service), psk: psk, isInitiator: true, label: label)
+            race.onDecide = { [unowned race] pc in
+                if let pc { cont.resume(returning: .connected(pc)) }
+                else if let r = race.unavailable { cont.resume(returning: .unavailable(r)) }
+                else if race.rejected { cont.resume(returning: .rejected) }
+                else { cont.resume(returning: .notFound) }
+            }
+            let link = BLEDialLink(psk: psk, service: service)
+            link.onUnavailable = { [weak race] r in race?.noteUnavailable(r) }
+            let pc = PeerConnection(transport: link, psk: psk, isInitiator: true, label: label)
             race.conns = [pc]
-            pc.onState = { [weak pc] st in
-                guard let pc else { return }
+            pc.onPeerNonce = { [weak race] in
+                // 相手が最初の段（乱数）に答えた。鍵が合えばすぐ ready になる。3 秒たっても ready でなければ、鍵を断られたと見る
+                guard let race else { return }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 3) { race.noteRejected(); race.timedOut() }
+            }
+            pc.onState = { [weak pc, weak race] st in
+                guard let pc, let race else { return }
                 switch st {
                 case .ready: race.won(pc)
                 case .failed, .closed: race.lost(pc)
@@ -436,7 +597,11 @@ extension PeerDial {
                 }
             }
             pc.start()
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { race.timedOut() }
+            hub.queue.async {
+                hub.whenKnown { DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { race.timedOut() } }
+            }
+            // 許可の画面が出たままでも、いつかは終える
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout + 60) { [weak race] in race?.timedOut() }
         }
     }
 }

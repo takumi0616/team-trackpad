@@ -40,7 +40,7 @@ public final class PairStore {
         /// 最後につないだ時の Mac の備えの状態（"ax=1;login=1;…"。2026-12-02 点検の改善点 1。前の版の履歴には無い）
         public var lastStatus: String?
         var pairing: PairingPayload? { PairingPayload.decode(payload) }
-        public var name: String { pairing?.name ?? "（読めません）" }
+        public var name: String { pairing?.name ?? tr("（読めません）", "(unreadable)") }
         /// この iPhone だけの鍵で登録した相手か（前の版の QR で組んだ相手は false）
         public var registered: Bool { pairing?.svc != nil && pairing?.isGroup != true }
         /// 参加の QR で入った相手（Mac で「終わる」と使えなくなる）
@@ -121,8 +121,17 @@ public enum PeerCommand {
 public enum PadBrand {
     /// 画面に出すアプリの名前
     nonisolated(unsafe) public static var appName = "Team Trackpad"
+    /// Team Trackpad か（Team の根の画面が入にする。Control・PairScreen は切のまま）。2026-12-04 点検の改善点 2・9・10：
+    /// Team は Bluetooth だけでつなぎ（Wi-Fi で探さない＝ローカルネットワークの許可を求めない）、言葉も Team の言葉にする
+    nonisolated(unsafe) public static var isTeam = false
+    /// Wi-Fi（Bonjour・QR の住所）でも探すか（Control・PairScreen は探す）
+    public static var usesWiFi: Bool { !isTeam }
+    /// Mac に登録する時の名前（nil なら機種の名前）。Team は本人が決めた名前（2026-12-04 点検の改善点 13）
+    nonisolated(unsafe) public static var registrationName: (@MainActor () -> String)?
     /// つなぐ相手の呼び名
     nonisolated(unsafe) public static var peerWord = "Mac"
+    /// 探しても見つからない時の案内（nil なら「Mac の電源と、アプリが動いているか」）。PairScreen は画面役の iPhone を案内する
+    nonisolated(unsafe) public static var notFoundHint: (@MainActor () -> String)?
     /// 相手に名乗る名前（Team Trackpad は本人が決めた名前＝ほかの人の画面の印に出る）
     nonisolated(unsafe) public static var helloName: @MainActor () -> String = { PadModel.deviceShortName() }
     /// つないだ相手から、このアプリの知らない知らせ（PeerMessage.command）が来た時に呼ばれる（アプリが足した知らせを受けるため。
@@ -205,6 +214,15 @@ public final class PadRole: ObservableObject {
     @Published private(set) var searchAttempt = 0
     /// 画面役から最後に何か届いた時刻（画面役は 1 秒ごとに状態を送る）
     private var lastHeard = Date()
+    /// iPhone の Bluetooth が使えない時の理由（画面に直し方を出す。2026-12-04 点検の改善点 2）
+    @Published private(set) var bleIssue: BLEUnavailable?
+    /// つながらない試しが続いた回数と、そのうち鍵を断られた回数（つながると 0。2026-12-04 点検の改善点 3・10）
+    private var failStreak = 0
+    private var rejectStreak = 0
+    /// 最後に指・キーを送った時刻（画面を消してよいかを決める。2026-12-04 点検の改善点 5）
+    private(set) var lastActivity = Date()
+    /// つなぎ直しが始まった時刻（1 分続いたら画面が消えるのを許す）
+    private(set) var reconnectingSince: Date?
 
     public init(store: PairStore) { self.store = store }
 
@@ -255,56 +273,124 @@ public final class PadRole: ObservableObject {
         peerName = p.name
         dialToken += 1
         let token = dialToken
-        // Bonjour で見つかった相手を少し待ってから、住所＋番号と一緒に競争させる
-        let b = PeerBrowser()
-        b.onResults = { [weak self] list in
-            let eps = list.filter { $0.name == p.name }.map(\.endpoint)
-            Task { @MainActor in self?.bonjour = eps }
+        // Team は Bluetooth だけ（Wi-Fi で探さない＝ローカルネットワークの許可を求めない。2026-12-04 点検の改善点 2・前回の 9）
+        let wifi = PadBrand.usesWiFi
+        if wifi {
+            // Bonjour で見つかった相手を少し待ってから、住所＋番号と一緒に競争させる
+            let b = PeerBrowser()
+            b.onResults = { [weak self] list in
+                let eps = list.filter { $0.name == p.name }.map(\.endpoint)
+                Task { @MainActor in self?.bonjour = eps }
+            }
+            browser = b
+            b.start()
         }
-        browser = b
-        b.start()
         Task {
+            var ble: BLEDialResult = .notFound
             // Bluetooth を先に試す（設定で切れる）。Wi-Fi の省電力の眠りが無いので、指の知らせの遅れのばらつきが小さい見込み
-            if UserDefaults.standard.object(forKey: PadPref.preferBluetooth) as? Bool ?? true {
+            if !wifi || (UserDefaults.standard.object(forKey: PadPref.preferBluetooth) as? Bool ?? true) {
                 let t0 = CACurrentMediaTime()
                 // 11/27 本人「はじめから Bluetooth 接続に」：4 秒では、起こしたばかりの画面役の広告が見える前に Wi-Fi へ流れた。8 秒待つ
-                let bpc = await PeerDial.connectBLE(psk: key, label: p.name, service: p.svc.map { CBUUID(string: $0) }, timeout: 8)
-                Diag.log(String(format: "pad ble dial %@ in %.2fs", bpc == nil ? "failed" : "ok", CACurrentMediaTime() - t0))
-                guard token == self.dialToken, self.wantConnected else { bpc?.cancel(); return }
-                if let bpc { self.browser?.stop(); self.browser = nil; self.adopt(bpc); return }
+                ble = await PeerDial.dialBLE(psk: key, label: p.name, service: p.svc.map { CBUUID(string: $0) }, timeout: 8)
+                Diag.log(String(format: "pad ble dial %@ in %.2fs", Self.word(ble), CACurrentMediaTime() - t0))
+                guard token == self.dialToken, self.wantConnected else { ble.connection?.cancel(); return }
+                if let bpc = ble.connection { self.browser?.stop(); self.browser = nil; self.adopt(bpc); return }
             } else {
                 try? await Task.sleep(nanoseconds: 700_000_000)
             }
             guard token == self.dialToken, self.wantConnected else { return }
-            var eps = self.bonjour
-            for a in p.addresses {
-                if let port = NWEndpoint.Port(rawValue: UInt16(clamping: p.port)) { eps.append(.hostPort(host: NWEndpoint.Host(a), port: port)) }
-            }
-            let pc = await PeerDial.connect(psk: key, label: p.name, endpoints: eps)
-            guard token == self.dialToken, self.wantConnected else { pc?.cancel(); return }
-            self.browser?.stop(); self.browser = nil
-            guard let pc else {
-                let w = PadBrand.peerWord
-                let notFound = tr("\(w)が見つかりません", "\(w) not found")
-                if case .reconnecting = self.phase { self.scheduleRetry(notFound) }
-                else if self.everConnected { self.phase = .reconnecting(notFound); self.scheduleRetry(notFound) }
-                else if Date().timeIntervalSince(self.connectStarted) < Self.firstSearchWindow {
-                    // 初めの 45 秒は、赤い文を出さずに探し直す
-                    self.searchAttempt += 1
-                    Diag.log("pad first search retry \(self.searchAttempt)")
-                    let token = self.dialToken
-                    Task {
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        guard self.wantConnected, token == self.dialToken else { return }
-                        self.dial()
-                    }
+            if case .unavailable(let r) = ble { self.bleIssue = r } else { self.bleIssue = nil }
+            if wifi {
+                var eps = self.bonjour
+                for a in p.addresses {
+                    if let port = NWEndpoint.Port(rawValue: UInt16(clamping: p.port)) { eps.append(.hostPort(host: NWEndpoint.Host(a), port: port)) }
                 }
-                else if p.isGroup { self.wantConnected = false; self.phase = .failed(tr("Mac が見つかりません。Mac のそばで、Bluetooth が入か確かめてください。Mac で「みんなで使う」を終えた後は、新しい参加の QR を読んでください", "Can't find your Mac. Stay close to it and check that Bluetooth is on. If \"Use together\" has ended on the Mac, scan a new join QR code.")) }
-                else { self.wantConnected = false; self.phase = .failed(tr("\(w)が見つかりません。\(w)で \(PadBrand.appName) が動いているか、Bluetooth が入か、同じ Wi-Fi（または Tailscale）か確かめてください。初めての時は「ローカルネットワーク」の許可の後に、もう一度「つなぐ」を押してください", "\(w) not found. Check that \(PadBrand.appName) is running on \(w), that Bluetooth is on, and that you're on the same Wi-Fi (or Tailscale). The first time, allow \"Local Network\", then tap \"Connect\" again.")) }
-                return
+                let pc = await PeerDial.connect(psk: key, label: p.name, endpoints: eps)
+                guard token == self.dialToken, self.wantConnected else { pc?.cancel(); return }
+                self.browser?.stop(); self.browser = nil
+                if let pc { self.adopt(pc); return }
             }
-            self.adopt(pc)
+            self.notConnected(p, ble)
         }
+    }
+
+    private static func word(_ r: BLEDialResult) -> String {
+        switch r {
+        case .connected: return "ok"
+        case .unavailable(let u): return "unavailable-\(u.rawValue)"
+        case .notFound: return "failed"
+        case .rejected: return "rejected"
+        }
+    }
+
+    /// iPhone の Bluetooth が使えない時の一言
+    static func bleText(_ r: BLEUnavailable) -> String {
+        switch r {
+        case .off: return tr("iPhone の Bluetooth が切です。コントロールセンターか「設定 › Bluetooth」で入にしてください", "Bluetooth is off on this iPhone. Turn it on in Control Center or Settings › Bluetooth.")
+        case .unauthorized: return tr("\(PadBrand.appName) に Bluetooth の許可がありません。下の「設定を開く」から Bluetooth を入にしてください", "\(PadBrand.appName) doesn't have Bluetooth permission. Tap \"Open Settings\" below and turn on Bluetooth.")
+        case .unsupported: return tr("この iPhone では Bluetooth LE を使えません", "Bluetooth LE isn't available on this iPhone.")
+        }
+    }
+
+    /// 参加の QR で入った人に、終わった・外されたと出す一言
+    static var guestEndedText: String {
+        tr("「みんなで使う」が終わったか、外されました。続けるには、Mac に出ている新しい参加の QR を読んでください",
+           "\"Use together\" has ended or you were removed. To continue, scan the new join QR code shown on the Mac.")
+    }
+
+    /// つながらなかった時：理由ごとに、探し直すか・止めて直し方を出すかを決める（2026-12-04 点検の改善点 2・3・10）
+    private func notConnected(_ p: PairingPayload, _ ble: BLEDialResult) {
+        let w = PadBrand.peerWord
+        failStreak += 1
+        if case .rejected = ble { rejectStreak += 1 } else if case .notFound = ble {} else { rejectStreak = 0 }
+        Diag.log("pad not connected \(Self.word(ble)) streak=\(failStreak) rejected=\(rejectStreak)")
+        let bluetoothOnly = !PadBrand.usesWiFi
+        // 許可が無い・使えない：探し直しても直らないので止めて、直し方を出す（Wi-Fi でも探すアプリは下の文のまま）
+        if bluetoothOnly, case .unavailable(let r) = ble, r != .off {
+            wantConnected = false; phase = .failed(Self.bleText(r)); return
+        }
+        // 参加の人：同じ鍵で 2 回断られた・一度つながった後に 3 回続けて見つからない＝「みんなで使う」が終わったか外された。止める
+        // （前は自分で止めるまでつなぎ直し続けた。Mac が「refused:」を送ってくれば、その時点で止まる）
+        if p.isGroup, rejectStreak >= 2 || (everConnected && failStreak >= 3) {
+            wantConnected = false; phase = .failed(Self.guestEndedText); return
+        }
+        // 登録した Mac：Mac は答えたのに 3 回続けて鍵を断られた＝この iPhone の登録が Mac で取り消された。止める（前回の 10）
+        if !p.isGroup, rejectStreak >= 3 {
+            wantConnected = false
+            phase = .failed(tr("この iPhone の登録が、\(w)で取り消されたようです。もう一度使うには、\(w)のメニューの「iPhone を登録する」で出した QR を読んで、登録し直してください",
+                               "This iPhone's registration seems to have been removed on the \(w). To use it again, scan the QR code from \"Register iPhone\" in the \(w)'s menu and register again."))
+            return
+        }
+        let reason: String
+        switch ble {
+        case .unavailable(let r) where bluetoothOnly: reason = Self.bleText(r)
+        case .rejected: reason = tr("\(w)が答えましたが、この iPhone の鍵を受けません", "The \(w) answered but didn't accept this iPhone's key")
+        default: reason = tr("\(w)が見つかりません", "\(w) not found")
+        }
+        if case .reconnecting = phase { scheduleRetry(reason) }
+        else if everConnected { phase = .reconnecting(reason); reconnectingSince = reconnectingSince ?? Date(); scheduleRetry(reason) }
+        else if bluetoothOnly, case .unavailable = ble {
+            // 初めから Bluetooth が切：入にしてから「つなぐ」を押してもらう
+            wantConnected = false; phase = .failed(reason)
+        }
+        else if Date().timeIntervalSince(connectStarted) < Self.firstSearchWindow {
+            // 初めの 45 秒は、赤い文を出さずに探し直す
+            searchAttempt += 1
+            Diag.log("pad first search retry \(searchAttempt)")
+            let token = dialToken
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard self.wantConnected, token == self.dialToken else { return }
+                self.dial()
+            }
+        }
+        else if p.isGroup { wantConnected = false; phase = .failed(tr("Mac が見つかりません。Mac のそばで、Bluetooth が入か確かめてください。Mac で「みんなで使う」を終えた後は、新しい参加の QR を読んでください", "Can't find your Mac. Stay close to it and check that Bluetooth is on. If \"Use together\" has ended on the Mac, scan a new join QR code.")) }
+        else if bluetoothOnly {
+            wantConnected = false
+            phase = .failed(tr("\(w)が見つかりません。\(w)で \(PadBrand.appName) が動いているか（右上のメニューバーの印）、\(w)と iPhone の Bluetooth が入か、\(w)のそばにいるか確かめてください",
+                               "\(w) not found. Check that \(PadBrand.appName) is running on the \(w) (the icon at the top right of its menu bar), that Bluetooth is on for both the \(w) and this iPhone, and that you're close to the \(w)."))
+        }
+        else { wantConnected = false; phase = .failed(tr("\(w)が見つかりません。\(w)で \(PadBrand.appName) が動いているか、Bluetooth が入か、同じ Wi-Fi（または Tailscale）か確かめてください。初めての時は「ローカルネットワーク」の許可の後に、もう一度「つなぐ」を押してください", "\(w) not found. Check that \(PadBrand.appName) is running on \(w), that Bluetooth is on, and that you're on the same Wi-Fi (or Tailscale). The first time, allow \"Local Network\", then tap \"Connect\" again.")) }
     }
 
     private func adopt(_ pc: PeerConnection) {
@@ -316,6 +402,10 @@ public final class PadRole: ObservableObject {
         store.noteConnected(kind: pc.kind)
         everConnected = true
         retries = 0
+        failStreak = 0; rejectStreak = 0
+        bleIssue = nil
+        reconnectingSince = nil
+        lastActivity = Date()
         lastHeard = Date()
         pc.onMessage = { [weak self] m in
             Task { @MainActor in
@@ -446,7 +536,35 @@ public final class PadRole: ObservableObject {
         let why = kickedNote ?? why
         kickedNote = nil
         tearDown()
-        if wantConnected { phase = .reconnecting(why); scheduleRetry(why) } else { phase = .failed(why) }
+        if wantConnected { phase = .reconnecting(why); reconnectingSince = reconnectingSince ?? Date(); scheduleRetry(why) } else { phase = .failed(why) }
+    }
+
+    /// アプリが前に戻った時（2026-12-04 点検の改善点 7・前回の 14）：線が生きているかすぐ確かめ、だめならすぐつなぎ直す
+    /// （前は 6 秒なにも届かないのを待ってから切れたと見ていた＝戻った直後に少し動かなかった）
+    func cameForward() {
+        guard wantConnected else { return }
+        switch phase {
+        case .connected:
+            guard let c = conn else { return }
+            let asked = Date()
+            pingID += 1
+            pingSent[pingID] = CACurrentMediaTime()
+            c.send(.ping(id: pingID))
+            let token = dialToken
+            Task {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard token == self.dialToken, self.wantConnected, self.conn === c, self.lastHeard < asked else { return }
+                Diag.log("pad came forward: no answer, reconnect now")
+                self.retries = 0
+                self.lost(tr("\(PadBrand.peerWord)から返事がありません", "No response from \(PadBrand.peerWord)"))
+            }
+        case .reconnecting:
+            // 待っている間のつなぎ直しを、すぐ始める
+            Diag.log("pad came forward: redial now")
+            retries = 0
+            dial()
+        default: break
+        }
     }
 
     private func noteRTT(_ v: Double) {
@@ -461,7 +579,11 @@ public final class PadRole: ObservableObject {
 
     private func scheduleRetry(_ why: String) {
         retries += 1
-        phase = .reconnecting(tr("\(why)・つなぎ直しています（\(retries) 回目）", "\(why) · Reconnecting (attempt \(retries))"))
+        // 続いた時は、確かめる所を添える（2026-12-04 点検・前回の 10：何を直せばよいか分からなかった）
+        let hint = PadBrand.isTeam && retries >= 5 && !isGuest
+            ? tr("。\(PadBrand.peerWord)の電源・\(PadBrand.peerWord)の Bluetooth・メニューバーの \(PadBrand.appName) の印を確かめてください", ". Check the \(PadBrand.peerWord)'s power, its Bluetooth, and the \(PadBrand.appName) icon in its menu bar.")
+            : ""
+        phase = .reconnecting(tr("\(why)・つなぎ直しています（\(retries) 回目）", "\(why) · Reconnecting (attempt \(retries))") + hint)
         let delay = min(5.0, 0.5 * Double(retries))
         let token = dialToken
         Task {
@@ -481,6 +603,7 @@ public final class PadRole: ObservableObject {
     var isGuest: Bool { store.savedPairing?.isGroup == true }
 
     func send(_ ms: [PeerMessage]) {
+        lastActivity = Date()
         guard let c = conn else { return }
         for m in ms { c.send(m) }
     }
@@ -500,6 +623,7 @@ public final class PadRole: ObservableObject {
         wantConnected = false
         dialToken += 1
         tearDown()
+        reconnectingSince = nil
         phase = .idle
     }
 }
@@ -507,9 +631,12 @@ public final class PadRole: ObservableObject {
 extension PairStore.SavedPeer {
     /// 履歴の 1 行に出す「最後につないだ日時・線の種類」（まだつないでいなければ、足した日時）
     public var whenText: String {
-        let f = DateFormatter(); f.locale = Locale(identifier: "ja_JP"); f.dateFormat = "M/d HH:mm"
+        // 英語の端末では、その言語の日付の書き方に（2026-12-04 点検の改善点 10）
+        let f = DateFormatter()
+        if Lang.isJapanese { f.locale = Locale(identifier: "ja_JP"); f.dateFormat = "M/d HH:mm" }
+        else { f.locale = Locale.current; f.setLocalizedDateFormatFromTemplate("MMMd HH:mm") }
         let kind = lastKind == "ble" ? "Bluetooth" : (lastKind == nil ? "" : "Wi-Fi")
-        if let t = lastConnected { return tr("最後につないだ \(f.string(from: t))", "Last connected \(f.string(from: t))") + (kind.isEmpty ? "" : "・\(kind)") }
+        if let t = lastConnected { return tr("最後につないだ \(f.string(from: t))", "Last connected \(f.string(from: t))") + (kind.isEmpty ? "" : tr("・", " · ") + kind) }
         return tr("まだつないでいません（足した \(f.string(from: added))）", "Not connected yet (added \(f.string(from: added)))")
     }
 }

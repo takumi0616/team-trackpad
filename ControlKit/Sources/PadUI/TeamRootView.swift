@@ -15,6 +15,9 @@ public struct TeamRootView: View {
         PadBrand.appName = "Team Trackpad"
         PadBrand.peerWord = "Mac"
         PadBrand.helloName = { TeamPrefs.displayName }
+        // Team は Bluetooth だけ・Team の言葉・登録の名前も本人が決めた名前（2026-12-04 点検の改善点 2・10・13）
+        PadBrand.isTeam = true
+        PadBrand.registrationName = { TeamPrefs.displayName }
     }
 
     public var body: some View {
@@ -34,8 +37,18 @@ enum TeamPrefs {
     static let siteLabel = "teamtrackpad.personalcast.net"
     /// ほかの人の画面の印に出る名前（決めていなければ機種の名前）
     @MainActor static var displayName: String {
-        let v = (UserDefaults.standard.string(forKey: nameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return v.isEmpty ? PadModel.deviceDisplayName() : String(v.prefix(24))
+        let v = String((UserDefaults.standard.string(forKey: nameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
+        if v.isEmpty { return PadModel.deviceDisplayName() }
+        // Mac の番の知らせ（"floor:you"＝自分・"floor:-"＝だれか）と同じ名前だと、ほかの人が「あなたが操作中」と取り違える
+        // （2026-12-04 点検の改善点 12。取り決めは名前で送るので、ここで避ける）
+        if v == "you" { return "You" }
+        if v == "-" { return "－" }
+        return v
+    }
+
+    /// 本人が名前を決めたか（登録の前に名前を聞くかを決める）
+    @MainActor static var hasChosenName: Bool {
+        !(UserDefaults.standard.string(forKey: nameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -124,12 +137,15 @@ struct TeamHomeView: View {
                         "Shown next to your marker on the Mac's screen when using it together. If left empty: \"\(PadModel.deviceDisplayName())\"."))
             }
             Section {
+                // URL を打つのが主・AirDrop は補助（2026-12-04 点検・前回の 20：壊れた Mac では AirDrop を受け取れない）
                 VStack(alignment: .leading, spacing: 6) {
-                    Label(tr("Mac には Team Trackpad（Mac 用・無料）を入れておきます。Mac で次の頁を開いて、ダウンロードのボタンを押します", "Install the free Team Trackpad for Mac. Open this page on your Mac and click the download button"), systemImage: "laptopcomputer.and.arrow.down")
-                    Text(TeamPrefs.siteLabel).font(.body.monospaced()).textSelection(.enabled).padding(.leading, 34)
+                    Label(tr("Mac には Team Trackpad（Mac 用・無料）を入れておきます。Mac のブラウザで次の住所を打って開き、ダウンロードのボタンを押します", "Install the free Team Trackpad for Mac. On your Mac, type this address into a browser, open it and click the download button"), systemImage: "laptopcomputer.and.arrow.down")
+                    Text(TeamPrefs.siteLabel).font(.title3.monospaced().weight(.semibold)).textSelection(.enabled).padding(.leading, 34)
+                        .accessibilityIdentifier("team-site-url")
                 }
                 ShareLink(item: TeamPrefs.siteURL) {
-                    Label(tr("Mac へ送る（AirDrop など）", "Send to Mac (AirDrop etc.)"), systemImage: "square.and.arrow.up")
+                    Label(tr("Mac がふだんどおり使える時は、AirDrop などで送れます", "If your Mac works normally, you can also send it with AirDrop"), systemImage: "square.and.arrow.up")
+                        .font(.footnote)
                 }
                 .accessibilityIdentifier("team-send-url")
                 Label(tr("つなぐのは Bluetooth（Wi-Fi が無くても使えます）", "Connects over Bluetooth (works without Wi-Fi)"), systemImage: "dot.radiowaves.left.and.right")

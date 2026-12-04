@@ -15,6 +15,47 @@ enum AppPlace {
         return p.hasPrefix("/Applications/") || p.hasPrefix(home + "/Applications/")
     }
 
+    /// 版の文字（「1.2（34）」の形）
+    static func versionText(_ d: [String: Any]?) -> String {
+        let short = d?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = d?["CFBundleVersion"] as? String ?? "?"
+        return "\(short)（\(build)）"
+    }
+
+    private static var installedURL: URL {
+        URL(fileURLWithPath: "/Applications").appendingPathComponent(Bundle.main.bundleURL.lastPathComponent)
+    }
+
+    /// /Applications に同じアプリの、同じか新しい版があれば、その版の文字（無い・古い・別のアプリなら nil）。
+    /// 2026-12-04 点検 10：前は、そこにある物が新しい版でもごみ箱へ入れて、いま開いている古い版で置き換えていた
+    static func installedSameOrNewer() -> String? {
+        let dest = installedURL
+        guard dest.resolvingSymlinksInPath().path != Bundle.main.bundleURL.resolvingSymlinksInPath().path,
+              FileManager.default.fileExists(atPath: dest.path),
+              let theirs = NSDictionary(contentsOf: dest.appendingPathComponent("Contents/Info.plist")) as? [String: Any],
+              let mine = Bundle.main.infoDictionary,
+              theirs["CFBundleIdentifier"] as? String == mine["CFBundleIdentifier"] as? String else { return nil }
+        func v(_ d: [String: Any], _ k: String) -> String { d[k] as? String ?? "0" }
+        let short = v(theirs, "CFBundleShortVersionString").compare(v(mine, "CFBundleShortVersionString"), options: .numeric)
+        let build = v(theirs, "CFBundleVersion").compare(v(mine, "CFBundleVersion"), options: .numeric)
+        let sameOrNewer = short == .orderedDescending || (short == .orderedSame && build != .orderedAscending)
+        return sameOrNewer ? versionText(theirs) : nil
+    }
+
+    /// /Applications にある方を開き、いま開いている方を閉じる（installedSameOrNewer が版を返した時）
+    @MainActor static func openInstalled(log: (String) -> Void) {
+        let dest = installedURL
+        log("open installed \(dest.path)")
+        // 開いた方で「ログインした時に開く」を登録し直す（前の場所を指したままにしない）
+        UserDefaults.standard.set(true, forKey: "reRegisterLogin.v1")
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: dest, configuration: cfg) { _, err in
+            // 開けなかった時は、いまの方を閉じない（何も動いていない状態にしない）
+            Task { @MainActor in if err == nil { NSApp.terminate(nil) } else { UserDefaults.standard.set(false, forKey: "reRegisterLogin.v1") } }
+        }
+    }
+
     /// /Applications へ写して、写した方を開き直す（失敗した時は理由を返す）。元の場所の物は消さない（本人が消す）
     @MainActor static func moveToApplications(log: (String) -> Void) -> String? {
         let src = Bundle.main.bundleURL

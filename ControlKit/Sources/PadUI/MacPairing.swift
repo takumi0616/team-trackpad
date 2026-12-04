@@ -20,6 +20,8 @@ public final class MacRegistration: ObservableObject, Identifiable {
     public let id = UUID()
     public let payload: PairingPayload
     @Published private(set) var phase: Phase = .connecting
+    /// iPhone の Bluetooth が使えなかった理由（許可が無い時は「設定を開く」を出す）
+    @Published private(set) var bleIssue: BLEUnavailable?
     /// 登録できた時の中身（この iPhone だけの鍵・Bluetooth の印。アプリが足した付け足しの欄も）
     public private(set) var result: PairingPayload?
     private var pc: PeerConnection?
@@ -39,9 +41,17 @@ public final class MacRegistration: ObservableObject, Identifiable {
         }
         phase = .connecting
         Task {
-            let c = await PeerDial.connectBLE(psk: key, label: PadModel.deviceDisplayName(), service: CBUUID(string: svc), timeout: 12)
-            guard let c else {
-                phase = .failed(tr("Mac が見つかりません。Mac の近くで、iPhone と Mac の Bluetooth が入になっているか、QR の時間（5 分）が過ぎていないか確かめてください", "Can't find your Mac. Stay close to it, make sure Bluetooth is on for both the iPhone and the Mac, and check that the QR code (valid for 5 minutes) hasn't expired."))
+            // 名前は Mac の登録の一覧に出る（Team は本人が決めた名前。2026-12-04 点検の改善点 13）。
+            // 時間は 30 秒、しかも Bluetooth の許可の画面に答えている間は数えない（改善点 12：前は 12 秒で、許可の間に切れた）
+            let name = PadBrand.registrationName?() ?? PadModel.deviceDisplayName()
+            let r = await PeerDial.dialBLE(psk: key, label: name, service: CBUUID(string: svc), timeout: 30)
+            Diag.log("mac register dial \(r.connection == nil ? "failed" : "ok")")
+            guard let c = r.connection else {
+                switch r {
+                case .unavailable(let u): bleIssue = u; phase = .failed(PadRole.bleText(u))
+                case .rejected: phase = .failed(tr("この QR はもう使えません（5 分過ぎたか、もう使われました）。Mac のメニューの「iPhone を登録する」で QR を出し直してください", "This QR code can no longer be used (it expired after 5 minutes or was already used). Show a new one from \"Register iPhone\" in the Mac's menu."))
+                default: phase = .failed(tr("Mac が見つかりません。Mac の近くで、iPhone と Mac の Bluetooth が入になっているか、QR の時間（5 分）が過ぎていないか確かめてください", "Can't find your Mac. Stay close to it, make sure Bluetooth is on for both the iPhone and the Mac, and check that the QR code (valid for 5 minutes) hasn't expired."))
+                }
                 return
             }
             pc = c
@@ -97,12 +107,31 @@ public struct MacRegistrationSheet: View {
     @ObservedObject var reg: MacRegistration
     var onDone: (PairingPayload) -> Void
     @Environment(\.dismiss) private var dismiss
+    /// Team で名前をまだ決めていない時は、つなぐ前に名前を聞く（Mac の登録の一覧と、みんなで使う時の印に出る。2026-12-04 点検の改善点 13：
+    /// iOS 16 からは機種の名前しか取れず、同じ機種の 2 台が見分けられなかった）
+    @State private var naming = PadBrand.isTeam && !TeamPrefs.hasChosenName
+    @AppStorage(TeamPrefs.nameKey) private var name = ""
 
     public init(reg: MacRegistration, onDone: @escaping (PairingPayload) -> Void) { self.reg = reg; self.onDone = onDone }
 
     public var body: some View {
         NavigationStack {
             VStack(spacing: 24) {
+                if naming {
+                    Image(systemName: "person.crop.circle").font(.system(size: 44)).foregroundStyle(.tint)
+                    Text(tr("この iPhone の名前", "Name for this iPhone")).font(.headline)
+                    Text(tr("Mac の登録の一覧と、みんなで使う時の印の横に出ます。後で変えられます。", "Shown in the Mac's list of registered iPhones and next to your marker when using it together. You can change it later."))
+                        .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    TextField(PadModel.deviceDisplayName(), text: $name)
+                        .textFieldStyle(.roundedBorder)
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.next)
+                        .onSubmit { startAfterNaming() }
+                        .accessibilityIdentifier("register-name")
+                    Button { startAfterNaming() } label: { Text(tr("つなぐ", "Connect")).frame(maxWidth: .infinity) }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("register-name-next")
+                } else {
                 switch reg.phase {
                 case .connecting:
                     ProgressView()
@@ -119,6 +148,8 @@ public struct MacRegistrationSheet: View {
                 case .failed(let m):
                     Image(systemName: "exclamationmark.triangle").font(.system(size: 44)).foregroundStyle(.orange)
                     Text(m).multilineTextAlignment(.center)
+                    if reg.bleIssue == .unauthorized { OpenSettingsButton() }
+                }
                 }
             }
             .padding(32)
@@ -131,14 +162,19 @@ public struct MacRegistrationSheet: View {
                 }
             }
         }
-        .onAppear { if reg.phase == .connecting { reg.start() } }
+        .onAppear { if reg.phase == .connecting, !naming { reg.start() } }
         .onChange(of: reg.phase) { _, p in
             if p == .done, let r = reg.result {
                 onDone(r)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { dismiss() }
             }
         }
-        .interactiveDismissDisabled(reg.phase == .connecting)
+        .interactiveDismissDisabled(reg.phase == .connecting && !naming)
+    }
+
+    private func startAfterNaming() {
+        naming = false
+        if reg.phase == .connecting { reg.start() }
     }
 }
 #endif

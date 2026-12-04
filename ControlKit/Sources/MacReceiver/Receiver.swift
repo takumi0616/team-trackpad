@@ -4,6 +4,7 @@ import ApplicationServices
 import CoreImage
 import QuartzCore
 import ControlCore
+import CoreBluetooth
 import Network
 import ServiceManagement
 import SystemConfiguration
@@ -67,7 +68,10 @@ final class Receiver {
         let color: Int
         /// 印の位置（順番を持っていない間）。持っている人は本物のポインタの位置
         var pos: CGPoint
-        let guest: Bool
+        /// 参加の鍵で入ったか（2026-12-04 点検 9：同じ iPhone が線を替えた時に入り方も替わるので、見直せるよう var にした）
+        var guest: Bool
+        /// 最後に何か届いた時刻（2026-12-04 点検 1：返事の無い相手を外すため）
+        var heard = Date()
         init(key: String, conn: PeerConnection, name: String, color: Int, pos: CGPoint, guest: Bool) {
             self.key = key; self.conn = conn; self.name = name; self.color = color; self.pos = pos; self.guest = guest
         }
@@ -90,6 +94,16 @@ final class Receiver {
     private var profile = TrackpadProfile()
     private var lastSentProfile: TrackpadProfile?
     private var profileReadAt = Date.distantPast
+    /// 何も届かないと外すまでの秒（2026-12-04 点検 1）。iPhone は 0.2 秒ごとに ping を送り、自分は 6 秒届かないとつなぎ直すので、同じ 6 秒にした
+    private static let silentLimit = 6.0
+    private var lastTickAt = Date()
+    /// アクセシビリティの許可の様子（2026-12-04 点検 12：外れた・入った時にすぐ印と見張りを替える）
+    private var axTrusted = AXIsProcessTrusted()
+    private var axCheckedAt = Date.distantPast
+    /// Bluetooth の名乗りを止める・名乗り直す（2026-12-04 点検 1・14）
+    private let gate = AdvertiseGate()
+    /// 組の答えを待っている線が、時間切れ・切れたで無くなった（確かめの窓を閉じる。2026-12-04 点検 5）
+    var onPairExpired: ((PeerConnection) -> Void)?
 
     // ---- 時刻つきの動きを均して流す（11/27 本人「本物のトラックパッドのようななめらかさ」）
     private let motion = MotionPlayback()
@@ -139,7 +153,11 @@ final class Receiver {
     /// 本人の答え（登録する／やめる）
     func approvePairing(_ pc: PeerConnection, accept: Bool) {
         let oid = ObjectIdentifier(pc)
-        awaiting.remove(oid)
+        // 2026-12-04 点検 5：時間切れ・切れた後に押された「登録する」では登録しない（まだ答えを待っている線の時だけ）
+        guard awaiting.remove(oid) != nil, candidates.contains(where: { $0 === pc }) else {
+            trace.note("pairing answer ignored (line ended)")
+            return
+        }
         guard accept, pc.keyID == DeviceStore.pairingID else {
             pc.send(.command(PairingCommand.refused))
             trace.note("pairing refused")
@@ -205,8 +223,21 @@ final class Receiver {
     /// （眠る前の広告が戻らない時の保険。つながっている人がいる時は触らない）
     func didWake() {
         trace.note("wake people=\(people.count) ble=\(bleStatus)")
-        guard people.isEmpty, candidates.isEmpty else { return }
+        for p in people.values { p.heard = Date() }
+        guard people.isEmpty, candidates.isEmpty else {
+            // 2026-12-04 点検 1：人がいても名乗り直す（眠る前の名乗りが戻らないと、ほかの人が見つけられない）。
+            // 名乗りを少し止めて戻すだけなので、つながっている線は切れない
+            gate.pause(0.8)
+            return
+        }
         startBLE()
+    }
+
+    /// ユーザーの切り替えで、この画面が裏へ回った・戻った（2026-12-04 点検 14：裏の間は名乗らない）
+    func sessionActive(_ on: Bool) {
+        trace.note("session \(on ? "active" : "inactive")")
+        gate.setInactive(!on)
+        if on { didWake() }
     }
 
     func start() {
@@ -216,11 +247,11 @@ final class Receiver {
         plugin?.restart(host: pluginHost)
         status = devices.devices.isEmpty ? tr("iPhone がまだ登録されていません（「iPhone を登録する」から）", "No iPhone registered yet (use \"Register iPhone\")") : tr("iPhone を待っています", "Waiting for an iPhone")
         readProfile()
+        lastTickAt = Date()
         stateTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
-        frames = FrameDriver { [weak self] in self?.frame() }
-        frames?.onAttach = { [weak self] id, n in self?.trace.note("frames attach display=\(id) screens=\(n)") }
+        // 画面の合図（FrameDriver）は、だれかがつながった時に回し始める（2026-12-04 点検 4：updateRunning）
         if !exposeStarted {
             exposeStarted = true
             injector.expose.log = { [weak self] s in self?.trace.note(s) }
@@ -233,7 +264,8 @@ final class Receiver {
         ble?.stop(); ble = nil
         let b = BLEListener(service: devices.service, keys: { [keyBox] in keyBox.get() }, name: name)
         checkOtherReceiver()
-        b.advertiseSlot = { [slotBox] in slotBox.get() }
+        // 止める間（ユーザーの切り替えで裏の間・名乗り直しの間）は、ありえない番（2）を返す＝名乗らない（2026-12-04 点検 1・14）
+        b.advertiseSlot = { [slotBox, gate] in gate.blocked ? 2 : slotBox.get() }
         b.onState = { [weak self] s in Task { @MainActor in
             if self?.bleStatus != s { self?.trace.note("ble status \(s)") }
             self?.bleStatus = s; self?.onChange?()
@@ -278,6 +310,8 @@ final class Receiver {
                 }
                 self.candidates.removeAll { $0 === pc }
                 self.installIDs[ObjectIdentifier(pc)] = nil
+                // 組の答えを待っている間に切れた：確かめの窓を閉じる（2026-12-04 点検 5）
+                if self.awaiting.remove(ObjectIdentifier(pc)) != nil { self.trace.note("pairing line ended"); self.onPairExpired?(pc) }
                 if let p = self.people.values.first(where: { $0.conn === pc }) { self.leave(p.key, why: why) }
             }
         }
@@ -290,9 +324,11 @@ final class Receiver {
                 try? await Task.sleep(nanoseconds: 1_000_000_000); waited += 1
             }
             guard let self, let pc, pc !== self.current, self.candidates.contains(where: { $0 === pc }) else { return }
-            self.awaiting.remove(ObjectIdentifier(pc))
+            let wasAwaiting = self.awaiting.remove(ObjectIdentifier(pc)) != nil
             self.candidates.removeAll { $0 === pc }
             pc.cancel()
+            // 時間切れ：まだ出ている確かめの窓を閉じる（後から「登録する」を押しても登録しない。2026-12-04 点検 5）
+            if wasAwaiting { self.trace.note("pairing timed out"); self.onPairExpired?(pc) }
         }
     }
 
@@ -308,7 +344,31 @@ final class Receiver {
         }
         if people.isEmpty { status = why; overlay.update([]) } else { updateStatus() }
         broadcastFloor()
+        updateRunning()
         onChange?()
+    }
+
+    /// 画面の合図と見張りの時計は、つながっている人がいる間だけ回す（2026-12-04 点検 4：だれもいない間に 120 回/秒で起きていた）
+    private func updateRunning() {
+        if connected {
+            guard frames == nil else { return }
+            lastFrame = CACurrentMediaTime()
+            let f = FrameDriver { [weak self] in self?.frame() }
+            f.onAttach = { [weak self] id, n in self?.trace.note("frames attach display=\(id) screens=\(n)") }
+            frames = f
+        } else if let f = frames {
+            f.stop(); frames = nil
+        }
+    }
+
+    /// 何も届かなくなった相手を外す（2026-12-04 点検 1：Bluetooth の線が黙って死ぬと、押したままのボタン・キーが残り、番も空かなかった）
+    private func dropSilent(_ now: Date) {
+        for p in Array(people.values) where now.timeIntervalSince(p.heard) > Self.silentLimit {
+            trace.note("silent \(Int(now.timeIntervalSince(p.heard)))s kind=\(p.conn.kind)")
+            let c = p.conn
+            leave(p.key, why: tr("iPhone から返事が無いので切りました（iPhone がつなぎ直します）", "No response from the iPhone, so it was disconnected (it will reconnect)"))
+            c.cancel()
+        }
     }
 
     private func participantKey(_ pc: PeerConnection) -> String {
@@ -392,7 +452,14 @@ final class Receiver {
     func endGroup() {
         devices.endGroup()
         syncKeys()
-        for p in Array(people.values) where p.guest { leave(p.key, why: tr("みんなで使うのを終わりました", "Use together ended")); p.conn.cancel() }
+        // 参加の鍵の線は必ず切る（入り方の覚えが古くても、線の鍵で見る。2026-12-04 点検 9）
+        // 切る前に「終わりました」を送る（送らずに切ると、参加の iPhone は鍵の無い Mac をいつまでも探し続けた・2026-12-04 点検）
+        for p in Array(people.values) where p.guest || p.conn.keyID == DeviceStore.groupID {
+            p.conn.send(.command(GroupCommand.refusedPrefix + tr("みんなで使うのが終わりました。続けるには、新しい参加の QR を読んでください", "Use Together has ended. To continue, scan a new join QR code")))
+            leave(p.key, why: tr("みんなで使うのを終わりました", "Use together ended"))
+            let c = p.conn
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { c.cancel() }   // 知らせが届く間を置いて切る
+        }
         for c in candidates where c.keyID == DeviceStore.groupID { c.cancel() }
         blocked = []
         trace.note("group end")
@@ -411,6 +478,8 @@ final class Receiver {
     var groupActive: Bool { devices.groupActive }
 
     private func receive(_ m: PeerMessage, from pc: PeerConnection) {
+        // 届いた時刻（ping も含む。2026-12-04 点検 1）
+        if let p = people.values.first(where: { $0.conn === pc }) { p.heard = Date() }
         if case .hello(let n, _, _) = m {
             peerNames[ObjectIdentifier(pc)] = n
             if pc.keyID == DeviceStore.pairingID, !awaiting.contains(ObjectIdentifier(pc)) {
@@ -454,6 +523,9 @@ final class Receiver {
                     if holder == key { injector.releaseAll() }
                     old.cancel()
                 }
+                // 入り方（登録の鍵か参加の鍵か）が替わったら合わせる（2026-12-04 点検 9）
+                if p.guest != guest { trace.note("rejoin guest=\(guest)"); p.guest = guest }
+                p.heard = Date()
                 p.name = who
             } else {
                 if !ReceiverConfig.current.groupMode {
@@ -492,6 +564,9 @@ final class Receiver {
             pc.send(.command(PeerCaps.command([PeerCaps.timed, PeerCaps.gesture])))
             if ReceiverConfig.current.groupMode, let p = people[key] { pc.send(.command(GroupCommand.colorPrefix + GroupCommand.colors[p.color])) }
             trace.note("use kind=\(pc.kind)" + (ReceiverConfig.current.groupMode ? " people=\(people.count)" : ""))
+            updateRunning()
+            // だれもいない間は設定を読まないので、古ければ読み直す（読めたら変わった分を送る。2026-12-04 点検 4）
+            if Date().timeIntervalSince(profileReadAt) > 10 { readProfile() }
             sendProfile(force: true)
             broadcastFloor()
             onChange?()
@@ -636,9 +711,17 @@ final class Receiver {
     }
 
     private func tick() {
-        if Date().timeIntervalSince(otherCheckedAt) >= 3 { checkOtherReceiver() }
-        if Date().timeIntervalSince(profileReadAt) > 10 { readProfile() }
+        let now = Date()
+        // 主の糸が止まっていた・眠っていた後は、溜まった知らせを先に読ませる（その間を「返事が無い」と見ない。2026-12-04 点検 1）
+        if now.timeIntervalSince(lastTickAt) > 3 { for p in people.values { p.heard = now } }
+        lastTickAt = now
+        if now.timeIntervalSince(otherCheckedAt) >= 3 { checkOtherReceiver() }
+        checkAccessibility(now)
+        // トラックパッドの設定は、つながっている間だけ読む（2026-12-04 点検 4）
+        guard connected else { return }
+        if now.timeIntervalSince(profileReadAt) > 10 { readProfile() }
         sendProfile()
+        dropSilent(now)
         guard connected else { return }
         let ms = macStatus()
         let changed = ms != lastMacStatus
@@ -655,20 +738,24 @@ final class Receiver {
         }
     }
 
+    /// 許可の様子を見る（つながっている間は 1 秒・いない間は 5 秒ごと）。変われば印を替え、Mission Control の見張りを付け直す（2026-12-04 点検 12）
+    private func checkAccessibility(_ now: Date) {
+        guard now.timeIntervalSince(axCheckedAt) >= (connected ? 0.9 : 4.9) else { return }
+        axCheckedAt = now
+        let t = AXIsProcessTrusted()
+        guard t != axTrusted else { return }
+        axTrusted = t
+        trace.note("accessibility \(t ? "allowed" : "missing")")
+        injector.expose.reattach()
+        onChange?()
+    }
+
     /// この Mac のトラックパッドの設定を読む（SE2 の指の決まりを Mac と同じにするため・スクロールの向き）
+    /// 2026-12-04 点検 4：前は sh と defaults を 10 秒ごとに約 18 回起こしていた。いまは設定を直に読む（読む物と形は TrackpadProfile.readCommand と同じ）
     private func readProfile() {
         profileReadAt = Date()
         DispatchQueue.global(qos: .utility).async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/sh")
-            p.arguments = ["-c", TrackpadProfile.readCommand]
-            let out = Pipe()
-            p.standardOutput = out
-            p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { return }
-            let d = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            let prof = TrackpadProfile.parse(String(decoding: d, as: UTF8.self))
+            let prof = TrackpadProfile.parse(trackpadDefaultsText())
             Task { @MainActor in
                 self.profile = prof
                 self.injector.naturalScroll = prof.naturalScroll
@@ -682,6 +769,69 @@ final class Receiver {
         guard force || profile != lastSentProfile else { return }
         lastSentProfile = profile
         for p in people.values { p.conn.send(.command(profile.command)) }
+    }
+}
+
+/// TrackpadProfile.readCommand と同じ値を、外のコマンドを起こさずに読む（「名前=値」の行。無い値は空。2026-12-04 点検 4）
+private func trackpadDefaultsText() -> String {
+    let tp = "com.apple.AppleMultitouchTrackpad", dock = "com.apple.dock"
+    let global = kCFPreferencesAnyApplication as String
+    for app in [tp, dock, global] { CFPreferencesAppSynchronize(app as CFString) }
+    func read(_ key: String, _ app: String) -> String {
+        guard let v = CFPreferencesCopyAppValue(key as CFString, app as CFString) else { return "" }
+        if let n = v as? NSNumber { return n.stringValue }
+        if let s = v as? String { return s }
+        return ""
+    }
+    var lines: [String] = []
+    for k in ["Clicking", "Dragging", "TrackpadThreeFingerDrag", "TrackpadThreeFingerHorizSwipeGesture", "TrackpadThreeFingerVertSwipeGesture",
+              "TrackpadThreeFingerTapGesture", "TrackpadRightClick", "TrackpadPinch", "TrackpadRotate", "TrackpadTwoFingerDoubleTapGesture",
+              "TrackpadMomentumScroll", "FirstClickThreshold", "ForceSuppressed", "ActuationStrength"] {
+        lines.append("\(k)=\(read(k, tp))")
+    }
+    lines.append("scaling=\(read("com.apple.trackpad.scaling", global))")
+    lines.append("natural=\(read("com.apple.swipescrolldirection", global))")
+    lines.append("appexpose=\(read("showAppExposeGestureEnabled", dock))")
+    lines.append("forceclick=\(read("com.apple.trackpad.forceClick", global))")
+    return lines.joined(separator: "\n")
+}
+
+/// Bluetooth の名乗りを止める札（2026-12-04 点検 1・14）。Bluetooth の糸から読むので鍵つき
+final class AdvertiseGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inactive = false
+    private var pauseUntil = Date.distantPast
+    /// ユーザーの切り替えで、この画面が裏にある間
+    func setInactive(_ v: Bool) { lock.lock(); inactive = v; lock.unlock() }
+    /// 少しの間だけ止める（止めて戻す＝名乗り直し）
+    func pause(_ s: Double) { lock.lock(); pauseUntil = Date().addingTimeInterval(s); lock.unlock() }
+    var blocked: Bool { lock.lock(); defer { lock.unlock() }; return inactive || Date() < pauseUntil }
+}
+
+/// Bluetooth の許可と入・切を見る（はじめの設定の窓の段。2026-12-04 点検 6）。名乗りはしない（BLEListener とは別の、見るだけの窓口）
+final class BluetoothWatch: NSObject, CBPeripheralManagerDelegate {
+    private var pm: CBPeripheralManager?
+    private(set) var state: CBManagerState = .unknown
+    var onChange: (() -> Void)?
+    var ready: Bool { state == .poweredOn }
+
+    func start() {
+        guard pm == nil else { return }
+        pm = CBPeripheralManager(delegate: self, queue: .main, options: [CBPeripheralManagerOptionShowPowerAlertKey: false])
+    }
+
+    func peripheralManagerDidUpdateState(_ p: CBPeripheralManager) {
+        state = p.state
+        onChange?()
+    }
+
+    /// 許可が無い時はプライバシーの Bluetooth、切の時は Bluetooth の設定を開く
+    func openSettings() {
+        let auth = CBManager.authorization
+        let denied = auth == .denied || auth == .restricted || state == .unauthorized
+        let urls = denied ? ["x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"]
+                          : ["x-apple.systempreferences:com.apple.BluetoothSettings", "x-apple.systempreferences:com.apple.preferences.Bluetooth"]
+        for u in urls { if let url = URL(string: u), NSWorkspace.shared.open(url) { return } }
     }
 }
 
@@ -755,8 +905,8 @@ final class FrameDriver: NSObject {
 @MainActor
 final class TraceLog {
     private let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/" + ReceiverConfig.current.logFolder)
-    private var csv: FileHandle?
-    private var summary: FileHandle?
+    private var csv: LogFile?
+    private var summary: LogFile?
     private var n = (moves: 0, scrolls: 0, frames: 0, movedFrames: 0, stallFrames: 0)
     private var lastArrival = 0.0
     private var maxGap = 0.0
@@ -772,21 +922,45 @@ final class TraceLog {
         summary = open("summary.log", header: "", rotateAt: 5_000_000)
     }
 
-    private func open(_ name: String, header: String, rotateAt: Int) -> FileHandle? {
-        let url = dir.appendingPathComponent(name)
-        let fm = FileManager.default
-        if let a = try? fm.attributesOfItem(atPath: url.path), (a[.size] as? Int ?? 0) > rotateAt {
-            let old = dir.appendingPathComponent(name + ".1")
-            try? fm.removeItem(at: old)
-            try? fm.moveItem(at: url, to: old)
-        }
-        if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: Data(header.utf8)) }
-        let h = try? FileHandle(forWritingTo: url)
-        _ = try? h?.seekToEnd()
-        return h
+    private func open(_ name: String, header: String, rotateAt: Int) -> LogFile? {
+        LogFile(url: dir.appendingPathComponent(name), header: header, rotateAt: rotateAt)
     }
 
-    private func write(_ h: FileHandle?, _ s: String) { h?.write(Data(s.utf8)) }
+    /// 1 つの記録のファイル。決めた大きさを超えたら、動いている間でも 1 世代（.1）へ回す（2026-12-04 点検 8：前は起動の時だけ回していた）
+    final class LogFile {
+        private let url: URL
+        private let header: String
+        private let rotateAt: Int
+        private var handle: FileHandle?
+        private var size = 0
+
+        init(url: URL, header: String, rotateAt: Int) {
+            self.url = url; self.header = header; self.rotateAt = rotateAt
+            reopen()
+        }
+
+        private func reopen() {
+            try? handle?.close(); handle = nil
+            let fm = FileManager.default
+            if let a = try? fm.attributesOfItem(atPath: url.path), (a[.size] as? Int ?? 0) > rotateAt {
+                let old = URL(fileURLWithPath: url.path + ".1")
+                try? fm.removeItem(at: old)
+                try? fm.moveItem(at: url, to: old)
+            }
+            if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: Data(header.utf8)) }
+            handle = try? FileHandle(forWritingTo: url)
+            size = Int((try? handle?.seekToEnd()) ?? 0)
+        }
+
+        func write(_ d: Data) {
+            guard let handle else { return }
+            handle.write(d)
+            size += d.count
+            if size > rotateAt { reopen() }
+        }
+    }
+
+    private func write(_ h: LogFile?, _ s: String) { h?.write(Data(s.utf8)) }
 
     func note(_ s: String) {
         let f = DateFormatter(); f.dateFormat = "MM/dd HH:mm:ss"; f.timeZone = .current
@@ -861,6 +1035,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private let peopleItem = NSMenuItem(title: tr("参加している人", "People"), action: nil, keyEquivalent: "")
     private let endGroupItem = NSMenuItem(title: tr("みんなで使うのを終わる（参加した人を全員外す）", "End Use Together (remove everyone who joined)"), action: nil, keyEquivalent: "")
     private let defaults = UserDefaults.standard
+    /// Bluetooth の許可と入・切（はじめの設定の窓の段。2026-12-04 点検 6）
+    private let bluetooth = BluetoothWatch()
+    /// いま出している組の確かめの窓の線（時間切れ・切れた時に窓を閉じる。2026-12-04 点検 5）
+    private weak var pairingAsk: PeerConnection?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -926,6 +1104,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
         }
         receiver.onSetLogin = { [weak self] in self?.setLogin(true, fromPhone: true) }
+        receiver.onPairExpired = { [weak self] pc in self?.closePairingAsk(pc) }
+        bluetooth.onChange = { [weak self] in self?.setup.refresh() }
+        bluetooth.start()
+        // ユーザーの切り替え（2026-12-04 点検 14）：この画面が裏にある間は Bluetooth で名乗らない
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.receiver.sessionActive(false) }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.receiver.sessionActive(true) }
+        }
         // スリープから戻った時（改善点 2）
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
@@ -973,15 +1161,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                   done: { AppPlace.isInApplications },
                   action: { [weak self] in self?.moveToApplications() }),
             .init(title: tr("アクセシビリティを許可する", "Allow Accessibility"),
-                  detail: tr("許可が無いと、iPhone の指が Mac に届きません。押すと「システム設定」が開くので、\(app) を入にしてください。",
-                             "Without this, your iPhone can't move the pointer or type. Click to open System Settings, then turn on \(app)."),
+                  detail: tr("許可が無いと、iPhone の指が Mac に届きません。押すと許可を求める画面か「システム設定」が出るので、\(app) を入にしてください。",
+                             "Without this, your iPhone can't move the pointer or type. Click to see the permission prompt or System Settings, then turn on \(app)."),
                   button: tr("設定を開く", "Open Settings"),
                   done: { AXIsProcessTrusted() },
                   action: { [weak self] in
-                      let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                      _ = AXIsProcessTrustedWithOptions(opts)
-                      self?.openAccessibility()
+                      // 2026-12-04 点検 6：許可を求める画面とシステム設定を同時に開かない。初めの 1 回は求める画面だけ
+                      // （これで設定の一覧にこのアプリが載る）、次からはシステム設定だけを開く
+                      guard let self else { return }
+                      if !self.defaults.bool(forKey: "axPrompted.v1") {
+                          self.defaults.set(true, forKey: "axPrompted.v1")
+                          let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                          _ = AXIsProcessTrustedWithOptions(opts)
+                      } else {
+                          self.openAccessibility()
+                      }
                   }),
+            .init(title: tr("Bluetooth を使えるようにする", "Turn on Bluetooth"),
+                  detail: tr("iPhone とは Bluetooth でつながります。押すと、許可が無い時は「プライバシーとセキュリティ › Bluetooth」、切の時は「システム設定 › Bluetooth」が開くので、入にしてください。",
+                             "Your iPhone connects over Bluetooth. Click to open Privacy & Security › Bluetooth if permission is missing, or System Settings › Bluetooth if it's off, then turn it on."),
+                  button: tr("設定を開く", "Open Settings"),
+                  done: { [weak self] in self?.bluetooth.ready ?? false },
+                  action: { [weak self] in self?.bluetooth.openSettings() }),
             .init(title: tr("ログインした時に開く", "Open at login"),
                   detail: tr("再起動の後も \(app) が動いているように。動いていないと、トラックパッドが効かない時に使えません。",
                              "So \(app) is running after a restart. If it isn't running, you can't use it when your trackpad stops working."),
@@ -1000,6 +1201,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc private func showSetup() { setup.show(symbol: menuSymbol) }
 
     private func moveToApplications() {
+        // 2026-12-04 点検 10：アプリケーションのフォルダに同じか新しい版があれば、移さず（ごみ箱へ入れず）そちらを開く
+        if let there = AppPlace.installedSameOrNewer() {
+            let a = NSAlert()
+            a.messageText = tr("アプリケーションのフォルダに、同じか新しい版があります", "The Applications folder already has the same or a newer version")
+            a.informativeText = tr("アプリケーションのフォルダの \(ReceiverConfig.current.appName)（版 \(there)）を開き、いま開いている方（版 \(AppPlace.versionText(Bundle.main.infoDictionary))）は閉じます。ダウンロードにある方は、後で消してかまいません。",
+                                   "This opens \(ReceiverConfig.current.appName) in the Applications folder (version \(there)) and quits the one running now (version \(AppPlace.versionText(Bundle.main.infoDictionary))). You can delete the copy in Downloads afterward.")
+            a.addButton(withTitle: tr("そちらを開く", "Open That One"))
+            a.addButton(withTitle: tr("やめる", "Cancel"))
+            NSApp.activate(ignoringOtherApps: true)
+            if a.runModal() == .alertFirstButtonReturn { AppPlace.openInstalled(log: { [weak self] in self?.receiver.trace.note($0) }) }
+            return
+        }
         if let err = AppPlace.moveToApplications(log: { [weak self] in self?.receiver.trace.note($0) }) {
             let a = NSAlert()
             a.messageText = tr("アプリケーションのフォルダへ移せませんでした", "Couldn't move to the Applications folder")
@@ -1048,9 +1261,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         a.addButton(withTitle: tr("登録しない", "Don't Register"))
         a.alertStyle = .warning
         NSApp.activate(ignoringOtherApps: true)
-        let ok = a.runModal() == .alertFirstButtonReturn
-        receiver.approvePairing(pc, accept: ok)
+        pairingAsk = pc
+        let resp = a.runModal()
+        pairingAsk = nil
+        a.window.orderOut(nil)
         qrWindow?.close()   // 頼みが来た時点で QR の鍵は使い切った（断った時は出し直す）
+        if resp == .abort {
+            // 時間切れ・線が切れて窓を閉じた（2026-12-04 点検 5）
+            receiver.onNotice?(tr("登録しませんでした", "Not registered"), tr("時間が過ぎたか、iPhone との線が切れました。メニューの「iPhone を登録する」から、もう一度 QR を出してください。", "The time ran out or the iPhone disconnected. Choose \"Register iPhone\" in the menu to show a new QR code."))
+            return
+        }
+        receiver.approvePairing(pc, accept: resp == .alertFirstButtonReturn)
+    }
+
+    /// 組の答えを待っていた線が無くなった：出ている確かめの窓を閉じる（2026-12-04 点検 5）
+    private func closePairingAsk(_ pc: PeerConnection) {
+        guard let cur = pairingAsk, cur === pc else { return }
+        pairingAsk = nil
+        NSApp.stopModal(withCode: .abort)
+        // 窓の待ちは次の出来事が来るまで抜けないので、空の出来事を 1 つ入れて起こす
+        if let e = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+            NSApp.postEvent(e, atStart: false)
+        }
     }
 
     func menuWillOpen(_ menu: NSMenu) { refresh() }
@@ -1193,7 +1425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard let cg = CIContext().createCGImage(scaled, from: scaled.extent) else { return }
         let image = NSImageView(image: NSImage(cgImage: cg, size: NSSize(width: 320, height: 320)))
         image.frame = NSRect(x: 20, y: 120, width: 320, height: 320)
-        let label = NSTextField(wrappingLabelWithString: tr("参加する人は、iPhone の \(ReceiverConfig.current.appName) で「QR で参加する」を押して、この QR を読んでください。読むとすぐ入れます（この Mac で押す事はありません）。\n入った人の名前と色はメニューの「参加している人」に出ます。終える時はメニューの「みんなで使うのを終わる」。", "To join, open \(ReceiverConfig.current.appName) on your iPhone, tap \"Scan QR code\", and scan this QR code. You join right away (there's nothing to click on this Mac).\nEach person's name and color appear under \"People\" in the menu. To finish, choose \"End Use Together\" in the menu."))
+        let label = NSTextField(wrappingLabelWithString: tr("参加する人は、iPhone の \(ReceiverConfig.current.appName) で「QR を読む」を押して、この QR を読んでください。読むとすぐ入れます（この Mac で押す事はありません）。\n入った人の名前と色はメニューの「参加している人」に出ます。終える時はメニューの「みんなで使うのを終わる」。", "To join, open \(ReceiverConfig.current.appName) on your iPhone, tap \"Scan QR code\", and scan this QR code. You join right away (there's nothing to click on this Mac).\nEach person's name and color appear under \"People\" in the menu. To finish, choose \"End Use Together\" in the menu."))
         label.frame = NSRect(x: 20, y: 10, width: 320, height: 100)
         let w = groupWindow ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 450), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = tr("\(ReceiverConfig.current.appName)：みんなで使う", "\(ReceiverConfig.current.appName): Use Together")
@@ -1215,7 +1447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             qrTimer?.invalidate(); qrTimer = nil
             return
         }
-        qrLabel?.stringValue = tr("iPhone の \(ReceiverConfig.current.appName) で「\(ReceiverConfig.current.groupMode ? "QR を読む" : "Mac を登録する")」を押してこの QR を読み、この Mac に出る番号が iPhone と同じなら「登録する」を押してください。\nこの QR は 1 回だけ・あと \(left / 60) 分 \(left % 60) 秒使えます（窓を閉じると使えなくなります）。", "Open \(ReceiverConfig.current.appName) on your iPhone, tap \"Scan QR code\", and scan this QR code. If the number shown on this Mac matches the one on the iPhone, click \"Register\".\nThis QR code works once, for \(left / 60) min \(left % 60) sec more (it stops working if you close this window).")
+        qrLabel?.stringValue = tr("iPhone の \(ReceiverConfig.current.appName) で「\(ReceiverConfig.current.groupMode ? "QR を読む" : "Mac を登録する（QR を読む）")」を押してこの QR を読み、この Mac に出る番号が iPhone と同じなら「登録する」を押してください。\nこの QR は 1 回だけ・あと \(left / 60) 分 \(left % 60) 秒使えます（窓を閉じると使えなくなります）。", "Open \(ReceiverConfig.current.appName) on your iPhone, tap \"\(ReceiverConfig.current.groupMode ? "Scan QR code" : "Register a Mac (Scan QR Code)")\", and scan this QR code. If the number shown on this Mac matches the one on the iPhone, click \"Register\".\nThis QR code works once, for \(left / 60) min \(left % 60) sec more (it stops working if you close this window).")
     }
 
     /// QR を出す窓（中身は合言葉を含むので、写真や画面の写しに残さない）
