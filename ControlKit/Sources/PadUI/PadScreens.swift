@@ -262,13 +262,25 @@ struct PadKeyBar: View {
                     .fixedSize()
                     .accessibilityLabel(more ? tr("ほかのキーをしまう", "Hide more keys") : tr("ほかのキー（⌦・Home・End・F キー）", "More keys (Delete, Home, End, F keys)"))
                     .accessibilityIdentifier("keys-more")
-                // しまう時は、押したままの修飾キーも Mac で離してから印を消す（改善点 6）
-                FoldButton(action: { releaseSticky(); fold() })
+                // キーボードが出ている間は「キーボードを閉じる」（帯は残す）。閉じている間は帯ごとしまう（12/15 本人）
+                if keys.keyboardShown {
+                    KeyboardCloseButton(controller: keys)
+                } else {
+                    // しまう時は、押したままの修飾キーも Mac で離してから印を消す（改善点 6）
+                    FoldButton(icon: "chevron.down.circle", action: { releaseSticky(); fold() })
+                }
             }
             .frame(height: 36)
             .padding(.horizontal, 8)
         }
         .padding(.vertical, 6)
+        // 帯を下へ滑らせる：キーボードが出ていれば閉じる。閉じていれば帯をしまう（12/15 本人「下にスライドすることでしまえるように」）
+        .contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 20).onEnded { v in
+            let dy = v.translation.height, dx = v.translation.width
+            guard dy > 40, dy > abs(dx) * 1.5 else { return }
+            if keys.keyboardShown { keys.dismiss() } else { releaseSticky(); fold() }
+        })
         }
         .background(.ultraThinMaterial)
     }

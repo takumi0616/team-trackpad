@@ -97,6 +97,10 @@ public struct DirectKeyField: UIViewRepresentable {
             flush()
         }
 
+        /// iPhone のキーボードが出ている・閉じたを controller に知らせる（帯の「キーボードを閉じる」を出し分ける。12/15 本人）
+        public func textFieldDidBeginEditing(_ f: UITextField) { parent.controller?.setKeyboardShown(true) }
+        public func textFieldDidEndEditing(_ f: UITextField) { parent.controller?.setKeyboardShown(false) }
+
         public func textFieldShouldReturn(_ f: UITextField) -> Bool {
             if f.markedTextRange == nil { parent.onKey(KeyMap.XK.Return) }
             return false
@@ -154,13 +158,30 @@ public struct NoSwipeBack: UIViewControllerRepresentable {
 /// 「しまう」のボタン（入力欄の右に置く）
 public struct FoldButton: View {
     let action: () -> Void
-    public init(action: @escaping () -> Void) { self.action = action }
+    var icon = "keyboard.chevron.compact.down"
+    public init(icon: String = "keyboard.chevron.compact.down", action: @escaping () -> Void) { self.icon = icon; self.action = action }
     public var body: some View {
-        Button(action: action) { Image(systemName: "keyboard.chevron.compact.down").frame(minWidth: 30) }
+        Button(action: action) { Image(systemName: icon).frame(minWidth: 30) }
             .buttonStyle(.bordered)
             .fixedSize()
             .accessibilityLabel(tr("キーの帯とキーボードをしまう", "Hide the keys and keyboard"))
             .accessibilityIdentifier("keys-fold")
+    }
+}
+
+/// iPhone のキーボードだけを閉じるボタン（帯は残す。12/15 本人「ボタンをつけたり、下にスライドすることでしまえるように」）。
+/// キーボードが出ている間だけ、「しまう」のボタンの代わりに出す
+public struct KeyboardCloseButton: View {
+    @ObservedObject var controller: DirectKeyController
+    public init(controller: DirectKeyController) { self.controller = controller }
+    public var body: some View {
+        Button { controller.dismiss() } label: {
+            Image(systemName: "keyboard.chevron.compact.down").frame(minWidth: 30)
+        }
+        .buttonStyle(.borderedProminent)
+        .fixedSize()
+        .accessibilityLabel(tr("キーボードを閉じる", "Hide the keyboard"))
+        .accessibilityIdentifier("keyboard-close")
     }
 }
 
@@ -169,6 +190,8 @@ public struct FoldButton: View {
 @MainActor
 public final class DirectKeyController: ObservableObject {
     @Published public private(set) var japanese = false
+    /// iPhone のキーボードが出ているか（12/15 本人「キーボードを立ち上げた時しまえなくなります」）
+    @Published public private(set) var keyboardShown = false
     weak var field: DirectKeyTextField?
     public init() {}
 
@@ -185,6 +208,15 @@ public final class DirectKeyController: ObservableObject {
 
     /// iPhone のキーボードを閉じる
     public func dismiss() { _ = field?.resignFirstResponder() }
+
+    func setKeyboardShown(_ v: Bool) {
+        // かな／英数の切り替えは閉じてすぐ開き直す＝閉じた知らせは一拍おいて、まだ閉じていれば出す（ボタンがちらつかない）
+        if v { if !keyboardShown { keyboardShown = true }; return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.field?.isFirstResponder != true, self.keyboardShown else { return }
+            self.keyboardShown = false
+        }
+    }
 
     /// 押すたびに かな ⇄ 英数。キーボードが閉じていれば開く
     public func toggle() {
