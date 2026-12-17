@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreImage
 import QuartzCore
 import ControlCore
@@ -209,7 +210,40 @@ final class Receiver {
         let lock = Self.screenLocked ? 1 : 0
         // アプリケーションのフォルダの外（ダウンロードなど）で動いているか（改善点 6）
         let place = AppPlace.isInApplications ? 1 : 0
-        return PairingCommand.statusPrefix + "ax=\(ax);login=\(login);lock=\(lock);apps=\(place);ver=\(ver)"
+        // パスワードの欄が開いているか（認証の小窓。iPhone に「Face ID で入れる」を出すため。2026-12-15）
+        let auth = Self.authPrompt ? 1 : 0
+        return PairingCommand.statusPrefix + "ax=\(ax);login=\(login);lock=\(lock);apps=\(place);auth=\(auth);ver=\(ver)"
+    }
+
+    /// 認証の小窓（管理者のパスワード・Touch ID の代わりのパスワード）が前に出ていて、入力を隠す印が入っているか。
+    /// 12/15 の試し：管理者の小窓は前面が SecurityAgent・入力を隠す印が入で、受け手の打った字が届いた
+    static let authApps: Set<String> = ["com.apple.SecurityAgent", "com.apple.coreautha", "com.apple.LocalAuthenticationRemoteService"]
+    static var authPrompt: Bool {
+        guard IsSecureEventInputEnabled(), let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return false }
+        return authApps.contains(id) || id.hasPrefix("com.apple.LocalAuthentication")
+    }
+
+    /// iPhone から来た Mac のパスワードを、開いているパスワードの欄に打って返す（中身は記録しない）
+    private func secureType(_ pw: String, from me: Participant) {
+        func reply(_ r: String) { trace.note("secure type \(r)"); me.conn.send(.command(PairingCommand.secureTypeResultPrefix + r)) }
+        if me.guest { reply("guest"); return }
+        guard !pw.isEmpty, pw.allSatisfy({ KeyMap.typingKeysym($0) != nil }) else { reply("ascii"); return }
+        let go = { [weak self] in
+            guard let self else { return }
+            // 打つ直前にもう一度：パスワードの欄（入力を隠す印）が無ければ打たない＝ふつうの欄に字が見える形で入らない
+            guard IsSecureEventInputEnabled(), Self.authPrompt || Self.screenLocked else { reply("nofield"); return }
+            self.injector.type(pw)
+            self.injector.key(KeyMap.XK.Return, down: true); self.injector.key(KeyMap.XK.Return, down: false)
+            reply("ok")
+        }
+        if Self.screenLocked {
+            // ロック画面では、空白で欄を出して消してから打つ（1 字目が欄を出すのに使われて落ちないように。12/02 のロック画面の試しと同じ）
+            injector.key(0x20, down: true); injector.key(0x20, down: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.injector.key(KeyMap.XK.BackSpace, down: true); self?.injector.key(KeyMap.XK.BackSpace, down: false)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { go() }
+            }
+        } else { go() }
     }
 
     static var screenLocked: Bool {
@@ -574,6 +608,10 @@ final class Receiver {
         }
         if case .ping(let id) = m { pc.send(.pong(id: id)); return }
         guard let me = people.values.first(where: { $0.conn === pc }) else { return }
+        if case .command(let c) = m, let pw = PairingCommand.parseSecureType(c) {
+            secureType(pw, from: me)
+            return
+        }
         if case .command(let c) = m, c == PairingCommand.setLogin {
             // 「ログインした時に開く」を iPhone から入にする（登録した iPhone だけ。参加の人からは受けない）
             if !me.guest { trace.note("set login from iphone"); onSetLogin?() }

@@ -30,6 +30,7 @@ public struct PadRoleView: View {
         // 11/27 本人「小さなパソコンにする時、はじめから Bluetooth 接続に」：組があれば、開いたらすぐ（Bluetooth から）つなぐ
         .onAppear {
             if PadLaunch.route == "pad" { role.showcase(); return }
+            role.refreshMacPassword()
             if role.hasPairing, role.phase == .idle { role.connect() }
         }
         // ほかのアプリから戻った時は、線が生きているかすぐ確かめる（2026-12-04 点検の改善点 7）
@@ -104,6 +105,8 @@ public struct PadRoleView: View {
                     Button(role: .destructive) { confirmForget = true } label: { Label(PadBrand.isTeam ? tr("この Mac を忘れる", "Forget this Mac") : tr("組を忘れる", "Forget pairing"), systemImage: "trash") }
                 }
             }
+            // Mac のパスワード（Face ID で送る。Team の登録した Mac だけ。2026-12-15）
+            MacPasswordSection(role: role)
         }
         .navigationTitle(PadBrand.isTeam ? (role.peerName.isEmpty ? PadBrand.appName : role.peerName) : tr("トラックパッド役", "Trackpad"))
     }
@@ -148,6 +151,12 @@ struct PadSurfaceScreen: View {
             .padding(.horizontal, 12).padding(.vertical, 6)
             if role.floor != .alone || role.busyNote != nil { floorBar }
             MacReadinessBanner(role: role)
+            // Mac がパスワードを求めている時：Face ID で入れる（2026-12-15）
+            MacPasswordBar(role: role, onReleaseKeys: {
+                guard !sticky.isEmpty else { return }
+                role.send(sticky.sorted().reversed().map { .key(keysym: $0, down: false) })
+                sticky = []
+            })
             PadSurface(role: role)
                 .background(Color(white: 0.12))
                 .clipShape(RoundedRectangle(cornerRadius: 14))
@@ -236,13 +245,13 @@ struct PadKeyBar: View {
             // 横に滑らせる帯はやめ、幅に収める（12/03 本人「横スライドメニューの使い勝手が悪い・勝手に左に戻る」）。
             // キーの幅は帯の幅から決め、必ず収める（12/03 本人「スライドできない。ちゃんと作り込んで」・PadUI/KeyCaps.swift）
             if more {
-                KeyCapStrip(Self.moreKeys, sticky: sticky,
+                KeyCapStrip(Self.moreKeys, sticky: sticky, oneRow: true,
                             onKey: { k in role.send([.key(keysym: k, down: true), .key(keysym: k, down: false)]); releaseSticky() },
                             onMod: { k in toggleMod(k) })
                 .padding(.horizontal, 8)
                 .accessibilityIdentifier("pad-more-keys")
             }
-            KeyCapStrip([.esc, .tab, .cmd, .opt, .ctrl, .shift, .left, .up, .down, .right, .backspace, .enter], sticky: sticky,
+            KeyCapStrip([.esc, .tab, .cmd, .opt, .ctrl, .shift, .left, .up, .down, .right, .backspace, .enter], sticky: sticky, oneRow: true,
                         onKey: { k in role.send([.key(keysym: k, down: true), .key(keysym: k, down: false)]); releaseSticky() },
                         onMod: { k in toggleMod(k) })
             .padding(.horizontal, 8)
@@ -251,7 +260,8 @@ struct PadKeyBar: View {
                 if DirectKeyController.hasJapaneseKeyboard { InputModeToggle(controller: keys) }
                 // Mac に鍵がかかっている間は、打った字を iPhone の欄でも隠す（パスワードを打つため。2026-12-02 点検の改善点 2）
                 // 打った字は欄に溜めず、その場で送る（12/03 本人「即時反映に」「デリートキーも」）
-                DirectKeyField(secure: MacReadiness(role.macStatus).locked == true, controller: keys,
+                // Mac がパスワードを求めている時（ロック・認証の小窓）も、打った字を隠す（2026-12-15）
+                DirectKeyField(secure: MacReadiness(role.macStatus).locked == true || role.macStatus["auth"] == "1", controller: keys,
                                onText: { role.send([.text($0)]); releaseSticky() },
                                onKey: { k in role.send([.key(keysym: k, down: true), .key(keysym: k, down: false)]); releaseSticky() },
                                onCompose: { role.send([.composing($0)]) },

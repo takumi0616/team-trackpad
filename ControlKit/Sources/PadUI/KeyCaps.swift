@@ -83,31 +83,54 @@ public struct KeyCapStrip: View {
     let onKey: (UInt32) -> Void
     let onMod: (UInt32) -> Void
     var dark = false
+    /// 1 行に並べ、入りきらない時は横に滑らせる（12/15 本人「2行になっているコマンドボタンのやつは横スライドになっていいので1行にして」）。
+    /// 入りきる時は幅いっぱいに均等に広げる（滑らない）
+    var oneRow = false
+    static let rowKey: CGFloat = 44
+    static let rowSpacing: CGFloat = 6
+    static let rowHeight: CGFloat = 38
 
-    public init(_ keys: [KeyCap], sticky: Set<UInt32>, dark: Bool = false, onKey: @escaping (UInt32) -> Void, onMod: @escaping (UInt32) -> Void) {
-        self.keys = keys; self.sticky = sticky; self.dark = dark; self.onKey = onKey; self.onMod = onMod
+    public init(_ keys: [KeyCap], sticky: Set<UInt32>, dark: Bool = false, oneRow: Bool = false,
+                onKey: @escaping (UInt32) -> Void, onMod: @escaping (UInt32) -> Void) {
+        self.keys = keys; self.sticky = sticky; self.dark = dark; self.oneRow = oneRow; self.onKey = onKey; self.onMod = onMod
     }
 
     public var body: some View {
-        KeyGridLayout {
-            ForEach(keys) { k in
-                let on = k.kind == .mod && sticky.contains(k.keysym)
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    if k.kind == .mod { onMod(k.keysym) } else { onKey(k.keysym) }
-                } label: {
-                    Group {
-                        if let s = k.symbol { Image(systemName: s).font(.system(size: 16, weight: .semibold)) }
-                        else { Text(k.title).font(.system(size: 15, weight: .semibold, design: .rounded)) }
+        if oneRow {
+            GeometryReader { g in
+                // 並びの名前（id）は変えない＝押したままの印が替わっても、滑らせた位置は左へ戻らない
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Self.rowSpacing) {
+                        ForEach(keys) { k in cap(k).frame(minWidth: Self.rowKey, maxWidth: .infinity) }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
+                    .frame(minWidth: g.size.width, minHeight: Self.rowHeight, maxHeight: Self.rowHeight)
                 }
-                .buttonStyle(KeyCapStyle(on: on, dark: dark))
-                .accessibilityLabel(k.title)
-                .accessibilityAddTraits(on ? .isSelected : [])
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            }
+            .frame(height: Self.rowHeight)
+        } else {
+            KeyGridLayout {
+                ForEach(keys) { k in cap(k) }
             }
         }
+    }
+
+    private func cap(_ k: KeyCap) -> some View {
+        let on = k.kind == .mod && sticky.contains(k.keysym)
+        return Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if k.kind == .mod { onMod(k.keysym) } else { onKey(k.keysym) }
+        } label: {
+            Group {
+                if let s = k.symbol { Image(systemName: s).font(.system(size: 16, weight: .semibold)) }
+                else { Text(k.title).font(.system(size: 15, weight: .semibold, design: .rounded)) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(KeyCapStyle(on: on, dark: dark))
+        .accessibilityLabel(k.title)
+        .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
 

@@ -52,6 +52,23 @@
           }
         }
       }
+    },
+    "NSFaceIDUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覚えた Mac のパスワードを取り出して、Mac がパスワードを求めた時に送るために使います"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Used to unlock the saved Mac password and send it when your Mac asks for it."
+          }
+        }
+      }
     }
   }
 }

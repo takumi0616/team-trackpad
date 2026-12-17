@@ -167,6 +167,17 @@ public enum PairingCommand {
     /// Mac → iPhone：登録の知らせの終わり（pair-ok の後、アプリごとの付け足しの知らせがあればそれも送った後に送る）。
     /// iPhone はこれを受けて登録を終える
     public static let done = "pair-end"
+    /// iPhone → Mac：Mac のパスワードの欄へ打って返す（"macsecuretype:<UTF-8 の base64>"。2026-12-15 本人「パソコン側で生体認証が発生してもこのアプリで解決できるように」）。
+    /// Mac は、登録した iPhone からで、その時にパスワードの欄が開いている（入力を隠す印が入・前面が認証の小窓かロック画面）時だけ打つ。
+    /// 中身は記録・画面・診断に出さない。暗号の線の中だけで運ぶ
+    public static let secureTypePrefix = "macsecuretype:"
+    /// Mac → iPhone：上の結果（ok＝打った・nofield＝パスワードの欄が無い・guest＝参加の人からは受けない・ascii＝打てない字がある）
+    public static let secureTypeResultPrefix = "macsecuretype-r:"
+    public static func secureType(_ password: String) -> String { secureTypePrefix + Data(password.utf8).base64EncodedString() }
+    public static func parseSecureType(_ c: String) -> String? {
+        guard c.hasPrefix(secureTypePrefix), let d = Data(base64Encoded: String(c.dropFirst(secureTypePrefix.count))) else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
     public static func ok(id: String, key: Data) -> String { okPrefix + id + ":" + key.base64EncodedString() }
     public static func parseOK(_ c: String) -> (id: String, key: Data)? {
         guard c.hasPrefix(okPrefix) else { return nil }

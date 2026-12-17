@@ -107,6 +107,8 @@ public final class PairStore {
     /// 履歴から消す（鍵もこの iPhone から消える。いまの相手なら、いまの相手も外す）
     public func removeFromHistory(_ id: String) {
         saveHistory(history.filter { $0.id != id })
+        // 覚えた Mac のパスワードも一緒に消す（2026-12-15）
+        MacPasswordVault.remove(id)
         if let p = savedPairing, Self.peerID(p) == id { secrets.delete(account: Self.padPairingAccount) }
     }
 }
@@ -177,6 +179,12 @@ public final class PadRole: ObservableObject {
     @Published private(set) var peerName = ""
     /// Mac の受け手の備えの状態（"ax=1;login=1;ver=0.2.0"。Mac の時だけ）
     @Published private(set) var macStatus: [String: String] = [:]
+    /// 覚えた Mac のパスワードがあるか（中身は持たない。2026-12-15）
+    @Published private(set) var macPasswordSaved = false
+    struct MacPasswordNote: Equatable { var ok: Bool; var text: String }
+    /// パスワードを送った結果の一言（数秒で消える）
+    @Published private(set) var macPasswordNote: MacPasswordNote?
+    private var macPasswordNoteToken = 0
     /// いまの線の運び手（"wifi"・"ble"）
     @Published private(set) var linkKind = ""
     /// 相手ができること（Mac の受け手は "timed1"＝時刻つきの動きを均して流し、慣性も出す）。17e の画面役は何も言わない
@@ -253,11 +261,14 @@ public final class PadRole: ObservableObject {
     func remember(_ p: PairingPayload) { store.savedPairing = p }
     func forget() {
         disconnect()
+        if let id = macPasswordID { MacPasswordVault.remove(id) }
+        macPasswordSaved = false
         if let p = store.savedPairing, let id = PairStore.peerID(p) { store.removeFromHistory(id) } else { store.savedPairing = nil }
     }
 
     func connect() {
         Diag.opened("pad-connect")
+        refreshMacPassword()
         wantConnected = true
         retries = 0
         searchAttempt = 0
@@ -431,6 +442,16 @@ public final class PadRole: ObservableObject {
                     }
                     self.macStatus = d
                 }
+                if case .command(let c) = m, c.hasPrefix(PairingCommand.secureTypeResultPrefix) {
+                    let r = String(c.dropFirst(PairingCommand.secureTypeResultPrefix.count))
+                    Diag.log("pad macpw result \(r)")
+                    switch r {
+                    case "ok": self.noteMacPassword(true, tr("Mac へ入れました", "Entered on the Mac"))
+                    case "nofield": self.noteMacPassword(false, tr("Mac にパスワードの欄が見当たらないので、打ちませんでした", "The Mac isn't showing a password field, so nothing was typed"))
+                    case "ascii": self.noteMacPassword(false, tr("Mac で打てない字が入っています", "The password has characters the Mac can't type"))
+                    default: self.noteMacPassword(false, tr("この Mac には送れません", "Can't send to this Mac"))
+                    }
+                }
                 // アプリが足した知らせ（Control の直接の線の鍵が作り直された時など）は、アプリの受け口へ渡す
                 if case .command(let c) = m { PadBrand.onPeerCommand?(c, self.store) }
                 if case .command(let c) = m { self.groupCommand(c) }
@@ -597,6 +618,61 @@ public final class PadRole: ObservableObject {
     func askMacLoginOn() {
         Diag.log("pad ask mac login on")
         conn?.send(.command(PairingCommand.setLogin))
+    }
+
+    // MARK: Mac のパスワード（2026-12-15 本人「パソコン側で生体認証が発生してもこのアプリで解決できるように」）
+
+    /// パスワードを覚える相手の印（Team の、登録した Mac だけ。参加の人は持たない）
+    var macPasswordID: String? {
+        guard PadBrand.isTeam, !isGuest, let p = store.savedPairing else { return nil }
+        return PairStore.peerID(p)
+    }
+    var macLocked: Bool { macStatus["lock"] == "1" }
+    /// Mac がパスワードを求めているか（auth の欄を送る新しい受け手の時だけ。前の受け手には「打つ」の頼みを受ける口が無い）
+    var macAsksPassword: Bool {
+        guard phase == .connected, macStatus["auth"] != nil else { return false }
+        return macStatus["auth"] == "1" || macLocked
+    }
+
+    func refreshMacPassword() {
+        macPasswordSaved = macPasswordID.map(MacPasswordVault.has) ?? false
+    }
+
+    func saveMacPassword(_ pw: String, id: String) -> Bool {
+        let ok = MacPasswordVault.save(pw, for: id)
+        Diag.log("pad macpw save \(ok)")
+        refreshMacPassword()
+        return ok
+    }
+
+    func forgetMacPassword(id: String) {
+        MacPasswordVault.remove(id)
+        Diag.log("pad macpw forget")
+        refreshMacPassword()
+    }
+
+    /// Face ID を通して取り出し、Mac へ送る（Mac は、その時パスワードの欄が開いている時だけ打って返す）
+    func sendMacPassword() async {
+        guard let id = macPasswordID, let c = conn else { return }
+        guard let pw = await MacPasswordVault.read(id, reason: tr("\(peerName) のパスワードを Mac へ入れます", "Enter the password on \(peerName)")) else {
+            noteMacPassword(false, tr("やめました", "Cancelled"))
+            refreshMacPassword()
+            return
+        }
+        guard conn === c, phase == .connected else { noteMacPassword(false, tr("Mac との線が切れています", "Not connected to the Mac")); return }
+        lastActivity = Date()
+        c.send(.command(PairingCommand.secureType(pw)))
+        Diag.log("pad macpw sent")
+    }
+
+    private func noteMacPassword(_ ok: Bool, _ text: String) {
+        macPasswordNote = MacPasswordNote(ok: ok, text: text)
+        macPasswordNoteToken += 1
+        let t = macPasswordNoteToken
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if self.macPasswordNoteToken == t { self.macPasswordNote = nil }
+        }
     }
 
     /// 参加の QR で入った相手か（その Mac の備えは、持ち主の物なので口を出さない）
